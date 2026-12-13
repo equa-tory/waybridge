@@ -43,6 +43,7 @@ def load():
     state.setdefault('ping_limit', 500)
     state.setdefault('check_interval', 60)
     state.setdefault('auto_switch', True)
+    state.setdefault('start_connect', False)
     return state
 
 def download(url):
@@ -169,7 +170,16 @@ def xray():
 def config(state):
     if not state['nodes']: raise ValueError('No servers yet: add and refresh a subscription')
     if state['socks']==state['http'] or not all(1<=int(state[k])<=65535 for k in ('socks','http')): raise ValueError('Choose two different ports between 1 and 65535')
-    return {'log':{'loglevel':'warning'}, 'inbounds':[{'listen':state['listen'],'port':int(state['socks']),'protocol':'socks','settings':{'auth':'noauth','udp':True}}, {'listen':state['listen'],'port':int(state['http']),'protocol':'http'}], 'outbounds':[parse(state['nodes'][state['selected']]['link'])]}
+    proxy=parse(state['nodes'][state['selected']]['link'])
+    proxy['tag']='proxy'
+    local_ips=['10.0.0.0/8','172.16.0.0/12','192.168.0.0/16','127.0.0.0/8',
+               '169.254.0.0/16','100.64.0.0/10','::1/128','fc00::/7','fe80::/10']
+    return {'log':{'loglevel':'warning'},
+            'inbounds':[{'listen':state['listen'],'port':int(state['socks']),'protocol':'socks','settings':{'auth':'noauth','udp':True}}, {'listen':state['listen'],'port':int(state['http']),'protocol':'http'}],
+            'outbounds':[proxy,{'tag':'direct','protocol':'freedom'}],
+            'routing':{'domainStrategy':'IPIfNonMatch','rules':[
+                {'type':'field','domain':['full:localhost','domain:local'], 'outboundTag':'direct'},
+                {'type':'field','ip':local_ips,'outboundTag':'direct'}]}}
 
 # Latency is elapsed time until an HTTPS response through the actual proxy.
 PROBE_URL = 'https://www.cloudflare.com/cdn-cgi/trace'
@@ -310,6 +320,39 @@ def show(state):
         label='untested' if ping is None else ('-1' if ping<0 else '%d ms' % ping)
         print('%s %3d. %-30s  %s  [%s / %s]' % ('*' if i==state['selected'] else ' ',i+1,n['name'],label,n['transport'],n['security']))
 
+def settings_menu(state):
+    while True:
+        print('\nSETTINGS')
+        print('1. Listen address:       %s' % state['listen'])
+        print('2. SOCKS5 port:          %s' % state['socks'])
+        print('3. HTTP port:            %s' % state['http'])
+        print('4. Switch threshold:     %s ms' % state['ping_limit'])
+        print('5. Check interval:       %s seconds' % state['check_interval'])
+        print('6. Automatic switching:  %s' % ('on' if state['auto_switch'] else 'off'))
+        print('7. Connect on startup:   %s' % ('on' if state['start_connect'] else 'off'))
+        print('0. Back')
+        choice=input('> ').strip()
+        if choice=='0': return
+        if choice in ('6','7'):
+            key='auto_switch' if choice=='6' else 'start_connect'
+            state[key]=not state[key]; save(state)
+            continue
+        keys={'1':'listen','2':'socks','3':'http','4':'ping_limit','5':'check_interval'}
+        if choice not in keys: print('Choose a setting from the list.'); continue
+        key=keys[choice]
+        value=input('New value (Enter to cancel): ').strip()
+        if not value: continue
+        try:
+            if key!='listen':
+                value=int(value)
+                if value < 1: raise ValueError('Value must be positive')
+                if key in ('socks','http'):
+                    if value>65535: raise ValueError('Port must be between 1 and 65535')
+                    other='http' if key=='socks' else 'socks'
+                    if value==state[other]: raise ValueError('SOCKS5 and HTTP ports must differ')
+            state[key]=value; save(state)
+        except ValueError as e: print('Error:',e,file=sys.stderr)
+
 def menu(state):
     while True:
         current=state['nodes'][state['selected']]['name'] if state['nodes'] else 'none'
@@ -338,16 +381,7 @@ def menu(state):
                 if label: candidate['source_names'][url]=label
                 refresh(candidate); state.clear(); state.update(candidate)
             elif choice=='4': refresh(state)
-            elif choice=='5':
-                listen=input('Listen address [%s]: ' % state['listen']).strip() or state['listen']
-                socks=int(input('SOCKS5 port [%s]: ' % state['socks']).strip() or state['socks'])
-                http=int(input('HTTP port [%s]: ' % state['http']).strip() or state['http'])
-                if socks==http or not (1<=socks<=65535 and 1<=http<=65535): raise ValueError('Choose two different ports between 1 and 65535')
-                limit=int(input('Switch at latency in ms [%s]: ' % state['ping_limit']).strip() or state['ping_limit'])
-                interval=int(input('Check interval in seconds [%s]: ' % state['check_interval']).strip() or state['check_interval'])
-                enabled=input('Automatic switching (y/n) [%s]: ' % ('y' if state['auto_switch'] else 'n')).strip().lower()
-                if limit < 1 or interval < 1 or enabled not in ('','y','n'): raise ValueError('Use positive values and y or n')
-                state.update(listen=listen,socks=socks,http=http,ping_limit=limit,check_interval=interval,auto_switch=(enabled=='y' if enabled else state['auto_switch'])); save(state)
+            elif choice=='5': settings_menu(state)
             elif choice=='7': ping_all(state); show(state)
             elif choice=='6':
                 for i,s in enumerate(state['sources']): print('%d. %s' % (i+1,'VLESS link' if s.startswith('vless://') else urllib.parse.urlsplit(s).hostname))
@@ -365,9 +399,15 @@ def menu(state):
 
 def main():
     p=argparse.ArgumentParser(description='Waybridge terminal proxy manager')
-    p.add_argument('command',nargs='?',choices=['menu','connect','list','refresh','check','ping'],default='menu')
+    p.add_argument('command',nargs='?',choices=['menu','connect','list','refresh','check','ping'])
     args=p.parse_args(); state=load()
-    if args.command=='menu': menu(state)
+    if args.command is None:
+        if state['start_connect']:
+            try: run(state)
+            except KeyboardInterrupt: print('\nStopped.')
+            except Exception as e: print('Error:',e,file=sys.stderr)
+        menu(state)
+    elif args.command=='menu': menu(state)
     elif args.command=='connect': run(state)
     elif args.command=='list': show(state)
     elif args.command=='refresh': refresh(state)

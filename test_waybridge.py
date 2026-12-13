@@ -40,6 +40,23 @@ class LinkTests(unittest.TestCase):
         s={'nodes':[{'link':BASE+'type=tcp'}],'selected':0,'listen':'127.0.0.1','socks':2080,'http':2080}
         with self.assertRaises(ValueError): w.config(s)
 
+class SettingsTests(unittest.TestCase):
+    def test_change_one_setting_and_toggle_startup(self):
+        state={'listen':'127.0.0.1','socks':2080,'http':2081,'ping_limit':500,'check_interval':60,'auto_switch':True,'start_connect':False}
+        with patch('builtins.input',side_effect=['2','2082','7','0']), patch.object(w,'save') as save:
+            w.settings_menu(state)
+        self.assertEqual(state['socks'],2082)
+        self.assertEqual(state['http'],2081)
+        self.assertTrue(state['start_connect'])
+        self.assertEqual(save.call_count,2)
+
+    def test_rejects_duplicate_port_without_changing_settings(self):
+        state={'listen':'127.0.0.1','socks':2080,'http':2081,'ping_limit':500,'check_interval':60,'auto_switch':True,'start_connect':False}
+        with patch('builtins.input',side_effect=['2','2081','0']), patch.object(w,'save') as save:
+            w.settings_menu(state)
+        self.assertEqual(state['socks'],2080)
+        save.assert_not_called()
+
 class WindowsCompatibilityTests(unittest.TestCase):
     def test_unicode_state_round_trip_and_legacy_console(self):
         with tempfile.TemporaryDirectory() as directory:

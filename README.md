@@ -13,7 +13,7 @@ cd ~/git/waybridge
 
 On Windows, install Python 3, open the Waybridge folder, and double-click `start.bat` (or run `start.bat` from a terminal). The launcher downloads Xray if necessary.
 
-Choose **1** to connect, **2** to select a server, **3** to add a subscription or VLESS share link, **4** to refresh subscriptions, and **7** to check all servers. Each subscription has its own category; choose a name when adding it. Servers within a category are sorted by their last check, with unavailable or untested entries last. Press Ctrl+C to disconnect and return to the menu. On a new installation, add your subscription using option 3. Subscriptions are stored separately from this repository.
+Choose **1** to connect, **2** to select a server, **3** to add a subscription or VLESS share link, **4** to refresh subscriptions, and **7** to check all servers. Settings (option 5) let you change one item at a time and toggle connecting on startup. Each subscription has its own category; choose a name when adding it. Servers within a category are sorted by their last check, with unavailable or untested entries last. Press Ctrl+C to disconnect and return to the menu. On a new installation, add your subscription using option 3. Subscriptions are stored separately from this repository.
 
 The default listeners are `0.0.0.0:2080` (SOCKS5) and `0.0.0.0:2081` (HTTP); change the address or ports in option 5. **These proxies have no password and are reachable from the network.** Use a firewall or set the listen address to `127.0.0.1` if you do not want others to use them.
 
@@ -24,7 +24,22 @@ curl --proxy socks5h://127.0.0.1:2080 https://www.cloudflare.com/cdn-cgi/trace
 curl --proxy http://127.0.0.1:2081 https://www.cloudflare.com/cdn-cgi/trace
 ```
 
-Run `./start.sh connect` to connect without the menu, `./start.sh list` to list servers, `./start.sh ping` to check and list all servers, `./start.sh refresh` to refresh subscriptions, and `./start.sh check` to ask Xray to validate the selected configuration.
+Run `./start.sh menu` to open the menu even when connect on startup is enabled, `./start.sh connect` to connect without the menu, `./start.sh list` to list servers, `./start.sh ping` to check and list all servers, `./start.sh refresh` to refresh subscriptions, and `./start.sh check` to ask Xray to validate the selected configuration.
+
+## Local network and systemd
+
+Traffic sent through Waybridge to private IPv4 addresses, loopback, link-local, carrier-grade NAT, IPv6 unique-local or IPv6 link-local addresses goes directly, as do `localhost` and `.local` names. For other hostnames, Xray may resolve the name to check whether the destination is local. LANs using other public address ranges need an additional routing rule. The proxy does not change traffic from programs that do not use it.
+
+The included `waybridge.service` is configured for user `equa`, `/home/equa/git/waybridge`, and `/home/equa/.local/share/waybridge`. To install and enable it on this machine:
+
+```sh
+sudo cp ~/git/waybridge/waybridge.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now waybridge.service
+systemctl status waybridge.service
+```
+
+The service connects at boot independently of the connect-on-startup menu setting. It waits for `network-online.target` and restarts after failures. To see logs use `journalctl -u waybridge.service -f`; to stop and disable it use `sudo systemctl disable --now waybridge.service`. Stop the service before starting a second instance on the same ports.
 
 ## Latency and automatic switching
 

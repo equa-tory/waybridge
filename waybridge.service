@@ -1,0 +1,17 @@
+[Unit]
+Description=Waybridge VLESS proxy
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=equa
+WorkingDirectory=/home/equa/git/waybridge
+Environment=HOME=/home/equa
+Environment=WAYBRIDGE_HOME=/home/equa/.local/share/waybridge
+ExecStart=/home/equa/git/waybridge/start.sh connect
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
