@@ -4,10 +4,14 @@ A small terminal manager for Xray VLESS proxies. No desktop, browser, root acces
 
 ## Start
 
+On Linux:
+
 ```sh
 cd ~/git/waybridge
 ./start.sh
 ```
+
+On Windows, install Python 3, open the Waybridge folder, and double-click `start.bat` (or run `start.bat` from a terminal). The launcher downloads Xray if necessary.
 
 Choose **1** to connect, **2** to select a server, **3** to add a subscription or VLESS share link, **4** to refresh subscriptions, and **7** to check all servers. Each subscription has its own category; choose a name when adding it. Servers within a category are sorted by their last check, with unavailable or untested entries last. Press Ctrl+C to disconnect and return to the menu. On a new installation, add your subscription using option 3. Subscriptions are stored separately from this repository.
 
@@ -30,8 +34,8 @@ While connected, Waybridge checks the current proxy every 60 seconds by default.
 
 ## Requirements and portability
 
-Linux with Python 3 and internet access. An installed `xray` on PATH is used first; otherwise Waybridge downloads the latest official Xray Linux release and verifies its SHA-256 digest. Linux x86-64, aarch64, and armv7 are supported by the downloader. Set `XRAY_BIN` to use a specific Xray binary. On Arch or NixOS you may also install Xray through your package manager and run `./start.sh` as usual. The downloader and binaries for those systems have not been tested on those distributions.
+Windows or Linux with Python 3 and internet access. An installed `xray` on PATH is used first; otherwise Waybridge downloads the latest official Xray release for your platform and verifies its SHA-256 digest. The downloader supports Linux x86-64, aarch64 and armv7, and Windows x86-64 and ARM64. Set `XRAY_BIN` to use a specific Xray binary. On Arch or NixOS you may also install Xray through your package manager and run `./start.sh` as usual. The downloader and binaries for those systems have not been tested on those distributions.
 
 The subscription currently supplies VLESS XHTTP/REALITY and WebSocket/TLS nodes. VLESS links using RAW/TCP, gRPC, XHTTP, WebSocket, and HTTP Upgrade can be imported; unknown link parameters are rejected instead of silently discarded, except provider-specific `x-durev-*` metadata. The provider's standalone `concurrency` parameter is not applied unless multiplexing is explicitly enabled; its intended meaning is not documented by Xray's share-link specification. Advanced settings and other proxy protocols are not supported.
 
-Subscription URLs and credentials are stored in `~/.local/share/waybridge/state.json` with owner-only permissions (or `$XDG_DATA_HOME/waybridge`; override with `WAYBRIDGE_HOME`). They are separate from this project directory; keep that file private. Refresh needs access to all saved subscription URLs and preserves the existing list on failure. Xray runs in the foreground and stops with the app.
+Subscription URLs and credentials are stored in `~/.local/share/waybridge/state.json` with owner-only permissions on Linux (or `$XDG_DATA_HOME/waybridge`; override with `WAYBRIDGE_HOME`). On Windows, the same relative path is under your user profile and access depends on its Windows folder permissions. They are separate from this project directory; keep that file private. Refresh needs access to all saved subscription URLs and preserves the existing list on failure. Xray runs in the foreground and stops with the app.

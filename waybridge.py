@@ -32,14 +32,14 @@ def save(state):
     os.chmod(DATA, 0o700)
     fd, name = tempfile.mkstemp(dir=DATA, prefix='.state-')
     try:
-        with os.fdopen(fd, 'w') as f:
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
             json.dump(state, f, indent=2, ensure_ascii=False)
         os.replace(name, STATE)
     finally:
         if os.path.exists(name): os.unlink(name)
 
 def load():
-    state = json.loads(STATE.read_text()) if STATE.exists() else {'sources': [], 'nodes': [], 'selected': 0, 'listen': '0.0.0.0', 'socks': 2080, 'http': 2081}
+    state = json.loads(STATE.read_text(encoding='utf-8')) if STATE.exists() else {'sources': [], 'nodes': [], 'selected': 0, 'listen': '0.0.0.0', 'socks': 2080, 'http': 2081}
     state.setdefault('ping_limit', 500)
     state.setdefault('check_interval', 60)
     state.setdefault('auto_switch', True)
@@ -140,14 +140,16 @@ def xray():
     if os.environ.get('XRAY_BIN'): return os.environ['XRAY_BIN']
     found=shutil.which('xray')
     if found: return found
-    dest=DATA/'bin'/'xray'
+    system=platform.system()
+    exe='xray.exe' if system == 'Windows' else 'xray'
+    dest=DATA/'bin'/exe
     if dest.exists(): return str(dest)
     arch={'x86_64':'64','amd64':'64','aarch64':'arm64-v8a','arm64':'arm64-v8a','armv7l':'arm32-v7a'}.get(platform.machine().lower())
-    if platform.system() != 'Linux' or not arch: raise ValueError('Install Xray manually and set XRAY_BIN for this platform')
+    if system not in ('Linux','Windows') or not arch or (system == 'Windows' and arch == 'arm32-v7a'): raise ValueError('Install Xray manually and set XRAY_BIN for this platform')
     print('Downloading the official Xray release...')
     api='https://api.github.com/repos/XTLS/Xray-core/releases/latest'
     with urllib.request.urlopen(urllib.request.Request(api,headers={'User-Agent':'Waybridge/1.0'}),timeout=30) as r: release=json.load(r)
-    name='Xray-linux-'+arch+'.zip'
+    name='Xray-'+('windows' if system == 'Windows' else 'linux')+'-'+arch+'.zip'
     assets={a['name']:a['browser_download_url'] for a in release['assets']}
     if name not in assets or name+'.dgst' not in assets: raise ValueError('Official release archive or digest unavailable')
     def fetch(url):
@@ -157,10 +159,11 @@ def xray():
     if not expected or hashlib.sha256(archive).hexdigest().lower()!=expected.group(1).lower(): raise ValueError('Xray archive SHA256 verification failed')
     dest.parent.mkdir(parents=True,mode=0o700,exist_ok=True)
     with zipfile.ZipFile(io.BytesIO(archive)) as z:
-        for item in ('xray','geoip.dat','geosite.dat'):
+        for item in (exe,'geoip.dat','geosite.dat'):
             if item in z.namelist():
                 (dest.parent/item).write_bytes(z.read(item))
-    dest.chmod(0o700)
+    if not dest.exists(): raise ValueError('Xray executable is missing from the archive')
+    if system != 'Windows': dest.chmod(0o700)
     return str(dest)
 
 def config(state):
@@ -372,6 +375,8 @@ def main():
     elif args.command=='ping': ping_all(state); show(state)
 
 if __name__=='__main__':
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, 'reconfigure'): stream.reconfigure(errors='backslashreplace')
     def terminate(_signal, _frame): raise KeyboardInterrupt
     signal.signal(signal.SIGTERM, terminate)
     try: main()

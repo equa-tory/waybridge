@@ -1,5 +1,11 @@
 import base64
 import gzip
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from unittest.mock import patch
 import unittest
 import waybridge as w
 
@@ -33,6 +39,19 @@ class LinkTests(unittest.TestCase):
     def test_ports_must_differ(self):
         s={'nodes':[{'link':BASE+'type=tcp'}],'selected':0,'listen':'127.0.0.1','socks':2080,'http':2080}
         with self.assertRaises(ValueError): w.config(s)
+
+class WindowsCompatibilityTests(unittest.TestCase):
+    def test_unicode_state_round_trip_and_legacy_console(self):
+        with tempfile.TemporaryDirectory() as directory:
+            data=Path(directory)
+            with patch.object(w,'DATA',data), patch.object(w,'STATE',data/'state.json'):
+                state=w.load()
+                state['nodes']=[{'name':'Франция 🇫🇷','link':BASE+'type=tcp','transport':'raw','security':'none'}]
+                w.save(state)
+                self.assertEqual(w.load()['nodes'][0]['name'],'Франция 🇫🇷')
+            env=dict(os.environ,WAYBRIDGE_HOME=directory,PYTHONIOENCODING='cp1252')
+            result=subprocess.run([sys.executable,str(Path(w.__file__)),'list'],env=env,capture_output=True)
+            self.assertEqual(result.returncode,0,result.stderr)
 
 class FailoverTests(unittest.TestCase):
     def test_selects_fastest_working_alternative(self):
