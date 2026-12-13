@@ -1,0 +1,37 @@
+# Waybridge
+
+A small terminal manager for Xray VLESS proxies. No desktop, browser, root access, or Python packages required. It provides SOCKS5 and HTTP proxies; it does not automatically route all system traffic through them.
+
+## Start
+
+```sh
+cd ~/git/waybridge
+./start.sh
+```
+
+Choose **1** to connect, **2** to select a server, **3** to add a subscription or VLESS share link, **4** to refresh subscriptions, and **7** to check all servers. Each subscription has its own category; choose a name when adding it. Servers within a category are sorted by their last check, with unavailable or untested entries last. Press Ctrl+C to disconnect and return to the menu. On a new installation, add your subscription using option 3. Subscriptions are stored separately from this repository.
+
+The default listeners are `0.0.0.0:2080` (SOCKS5) and `0.0.0.0:2081` (HTTP); change the address or ports in option 5. **These proxies have no password and are reachable from the network.** Use a firewall or set the listen address to `127.0.0.1` if you do not want others to use them.
+
+Example from this machine while connected:
+
+```sh
+curl --proxy socks5h://127.0.0.1:2080 https://www.cloudflare.com/cdn-cgi/trace
+curl --proxy http://127.0.0.1:2081 https://www.cloudflare.com/cdn-cgi/trace
+```
+
+Run `./start.sh connect` to connect without the menu, `./start.sh list` to list servers, `./start.sh ping` to check and list all servers, `./start.sh refresh` to refresh subscriptions, and `./start.sh check` to ask Xray to validate the selected configuration.
+
+## Latency and automatic switching
+
+A check measures the time to receive an HTTPS response from Cloudflare through the VPN, including connection and TLS setup. It is not ICMP ping or download throughput. `-1` means the request failed or timed out; it can also mean the test site itself is unreachable. The list shows the most recent results, which can become stale; use option 7 to refresh them. Checking all servers runs several short-lived Xray processes and may take a while.
+
+While connected, Waybridge checks the current proxy every 60 seconds by default. If the check fails or reaches 500 ms, it checks all servers and switches to the fastest working alternative when it is faster than the current check. If none is better, it keeps the current server and retries at the next interval. Change the threshold, interval, or disable automatic switching in **Settings** (option 5). Restarting Xray to switch interrupts active connections, which applications must reconnect. Any server in any subscription may be selected. Monitoring works only while Waybridge is running.
+
+## Requirements and portability
+
+Linux with Python 3 and internet access. An installed `xray` on PATH is used first; otherwise Waybridge downloads the latest official Xray Linux release and verifies its SHA-256 digest. Linux x86-64, aarch64, and armv7 are supported by the downloader. Set `XRAY_BIN` to use a specific Xray binary. On Arch or NixOS you may also install Xray through your package manager and run `./start.sh` as usual. The downloader and binaries for those systems have not been tested on those distributions.
+
+The subscription currently supplies VLESS XHTTP/REALITY and WebSocket/TLS nodes. VLESS links using RAW/TCP, gRPC, XHTTP, WebSocket, and HTTP Upgrade can be imported; unknown link parameters are rejected instead of silently discarded, except provider-specific `x-durev-*` metadata. The provider's standalone `concurrency` parameter is not applied unless multiplexing is explicitly enabled; its intended meaning is not documented by Xray's share-link specification. Advanced settings and other proxy protocols are not supported.
+
+Subscription URLs and credentials are stored in `~/.local/share/waybridge/state.json` with owner-only permissions (or `$XDG_DATA_HOME/waybridge`; override with `WAYBRIDGE_HOME`). They are separate from this project directory; keep that file private. Refresh needs access to all saved subscription URLs and preserves the existing list on failure. Xray runs in the foreground and stops with the app.

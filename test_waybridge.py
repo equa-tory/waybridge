@@ -1,0 +1,50 @@
+import base64
+import gzip
+import unittest
+import waybridge as w
+
+BASE='vless://11111111-1111-4111-8111-111111111111@example.com:443?'
+
+class LinkTests(unittest.TestCase):
+    def test_subscription_wrappers(self):
+        link=BASE+'type=tcp#example'
+        self.assertEqual(w.decode_subscription(base64.b64encode((link+'\n').encode())),[link])
+        self.assertEqual(w.decode_subscription(gzip.decompress(gzip.compress(link.encode()))),[link])
+
+    def test_reality_xhttp(self):
+        out=w.parse(BASE+'type=xhttp&security=reality&pbk=public&sid=1234&path=%2Fa&mode=stream-one')
+        self.assertEqual(out['streamSettings']['xhttpSettings']['path'],'/a')
+        self.assertEqual(out['streamSettings']['realitySettings']['publicKey'],'public')
+
+    def test_grpc_and_raw(self):
+        self.assertEqual(w.parse(BASE+'type=grpc&serviceName=foo&mode=multi')['streamSettings']['grpcSettings'],{'serviceName':'foo','multiMode':True})
+        self.assertEqual(w.parse(BASE+'type=tcp')['streamSettings']['network'],'raw')
+
+    def test_panel_reality_hint_and_xhttp_padding(self):
+        link=BASE+'type=xhttp&security=reality&pbk=public&support-x25519mlkem768=true&x_padding_bytes=100-1000&extra=%7B%22mode%22%3A%22auto%22%7D'
+        extra=w.parse(link)['streamSettings']['xhttpSettings']['extra']
+        self.assertEqual(extra['xPaddingBytes'],'100-1000')
+        with self.assertRaises(ValueError):
+            w.parse(link+'&x_padding_bytes=20-30&extra=%7B%22xPaddingBytes%22%3A%22100-1000%22%7D')
+
+    def test_unknown_parameter_rejected(self):
+        with self.assertRaisesRegex(ValueError,'Unsupported link parameters'): w.parse(BASE+'type=tcp&mystery=value')
+
+    def test_ports_must_differ(self):
+        s={'nodes':[{'link':BASE+'type=tcp'}],'selected':0,'listen':'127.0.0.1','socks':2080,'http':2080}
+        with self.assertRaises(ValueError): w.config(s)
+
+class FailoverTests(unittest.TestCase):
+    def test_selects_fastest_working_alternative(self):
+        state={'selected':0,'nodes':[{'ping':700},{'ping':-1},{'ping':300},{'ping':200}]}
+        self.assertEqual(w.best_alternative(state,700),3)
+        self.assertEqual(w.best_alternative(state,-1),3)
+        self.assertIsNone(w.best_alternative(state,100))
+
+    def test_categories_keep_subscription_identity(self):
+        sources=['https://one.example/sub/secret','https://two.example/sub/secret']
+        state={'sources':sources,'source_names':{sources[1]:'Friends'}}
+        self.assertEqual(w.category(state,{'source':sources[0]}),(0,'Subscription 1 (one.example)'))
+        self.assertEqual(w.category(state,{'source':sources[1]}),(1,'Friends'))
+
+if __name__ == '__main__': unittest.main()
