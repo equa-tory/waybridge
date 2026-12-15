@@ -19,6 +19,7 @@ import subprocess
 import sys
 import tempfile
 import urllib.parse
+import urllib.error
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -47,8 +48,17 @@ def load():
     return state
 
 def download(url):
+    url = urllib.parse.quote(url, safe=":/?#[]@!$&'()*+,;=%")
     req = urllib.request.Request(url, headers={'User-Agent': 'Waybridge/1.0', 'Accept-Encoding': 'gzip'})
-    with urllib.request.urlopen(req, timeout=30) as resp:
+    # Windows system proxy settings may point to a stopped local proxy.
+    # Prefer a direct connection, then try the configured proxy if needed.
+    try:
+        resp = urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=30)
+    except urllib.error.HTTPError:
+        raise
+    except (urllib.error.URLError, TimeoutError):
+        resp = urllib.request.urlopen(req, timeout=30)
+    with resp:
         body = resp.read(LIMIT+1)
         if len(body)>LIMIT: raise ValueError('Subscription is too large')
         if resp.headers.get('Content-Encoding', '').lower() == 'gzip' or body.startswith(b'\x1f\x8b'):
@@ -137,14 +147,15 @@ def refresh(state):
     save(state)
     print('Loaded',len(nodes),'servers.')
 
-def xray():
-    if os.environ.get('XRAY_BIN'): return os.environ['XRAY_BIN']
-    found=shutil.which('xray')
-    if found: return found
+def xray(update=False):
+    if not update and os.environ.get('XRAY_BIN'): return os.environ['XRAY_BIN']
     system=platform.system()
     exe='xray.exe' if system == 'Windows' else 'xray'
     dest=DATA/'bin'/exe
-    if dest.exists(): return str(dest)
+    if not update:
+        if dest.exists(): return str(dest)
+        found=shutil.which('xray')
+        if found: return found
     arch={'x86_64':'64','amd64':'64','aarch64':'arm64-v8a','arm64':'arm64-v8a','armv7l':'arm32-v7a'}.get(platform.machine().lower())
     if system not in ('Linux','Windows') or not arch or (system == 'Windows' and arch == 'arm32-v7a'): raise ValueError('Install Xray manually and set XRAY_BIN for this platform')
     print('Downloading the official Xray release...')
@@ -160,10 +171,16 @@ def xray():
     if not expected or hashlib.sha256(archive).hexdigest().lower()!=expected.group(1).lower(): raise ValueError('Xray archive SHA256 verification failed')
     dest.parent.mkdir(parents=True,mode=0o700,exist_ok=True)
     with zipfile.ZipFile(io.BytesIO(archive)) as z:
-        for item in (exe,'geoip.dat','geosite.dat'):
+        if exe not in z.namelist(): raise ValueError('Xray executable is missing from the archive')
+        for item in ('geoip.dat','geosite.dat',exe):
             if item in z.namelist():
-                (dest.parent/item).write_bytes(z.read(item))
-    if not dest.exists(): raise ValueError('Xray executable is missing from the archive')
+                fd,temporary=tempfile.mkstemp(dir=dest.parent,prefix='.download-')
+                try:
+                    with os.fdopen(fd,'wb') as f: f.write(z.read(item))
+                    if item==exe and system != 'Windows': os.chmod(temporary,0o700)
+                    os.replace(temporary,dest.parent/item)
+                finally:
+                    if os.path.exists(temporary): os.unlink(temporary)
     if system != 'Windows': dest.chmod(0o700)
     return str(dest)
 
@@ -399,7 +416,7 @@ def menu(state):
 
 def main():
     p=argparse.ArgumentParser(description='Waybridge terminal proxy manager')
-    p.add_argument('command',nargs='?',choices=['menu','connect','list','refresh','check','ping'])
+    p.add_argument('command',nargs='?',choices=['menu','connect','list','refresh','check','ping','update-xray'])
     args=p.parse_args(); state=load()
     if args.command is None:
         if state['start_connect']:
@@ -413,6 +430,7 @@ def main():
     elif args.command=='refresh': refresh(state)
     elif args.command=='check': run(state,True)
     elif args.command=='ping': ping_all(state); show(state)
+    elif args.command=='update-xray': print('Xray installed at',xray(update=True))
 
 if __name__=='__main__':
     for stream in (sys.stdout, sys.stderr):

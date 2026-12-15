@@ -4,8 +4,9 @@ import os
 import subprocess
 import sys
 import tempfile
+import urllib.error
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import patch, MagicMock
 import unittest
 import waybridge as w
 
@@ -56,6 +57,24 @@ class SettingsTests(unittest.TestCase):
             w.settings_menu(state)
         self.assertEqual(state['socks'],2080)
         save.assert_not_called()
+
+class SubscriptionDownloadTests(unittest.TestCase):
+    def test_unicode_url_uses_direct_connection(self):
+        response=MagicMock(); response.__enter__.return_value=response
+        response.read.return_value=b'vless://example'; response.headers.get.return_value=''
+        opener=MagicMock(); opener.open.return_value=response
+        with patch.object(w.urllib.request,'build_opener',return_value=opener), patch.object(w.urllib.request,'urlopen') as fallback:
+            self.assertEqual(w.download('https://example.com/Equa-PС'),b'vless://example')
+        self.assertIn('Equa-P%D0%A1',opener.open.call_args.args[0].full_url)
+        fallback.assert_not_called()
+
+    def test_system_proxy_is_fallback_for_connection_failure(self):
+        response=MagicMock(); response.__enter__.return_value=response
+        response.read.return_value=b'vless://example'; response.headers.get.return_value=''
+        opener=MagicMock(); opener.open.side_effect=urllib.error.URLError('unreachable')
+        with patch.object(w.urllib.request,'build_opener',return_value=opener), patch.object(w.urllib.request,'urlopen',return_value=response) as fallback:
+            self.assertEqual(w.download('https://example.com/sub'),b'vless://example')
+        fallback.assert_called_once()
 
 class WindowsCompatibilityTests(unittest.TestCase):
     def test_unicode_state_round_trip_and_legacy_console(self):
