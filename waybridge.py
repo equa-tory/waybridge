@@ -224,6 +224,7 @@ def write_config(cfg):
 def compatible_xray(binary, cfg, path, announce=False):
     # Recent Xray releases reject unencrypted VLESS to public servers.
     # Keep an existing legacy profile usable when an older system core accepts it.
+    if os.environ.get('XRAY_BIN'): return binary
     outbound=cfg['outbounds'][0]
     user=outbound['settings']['vnext'][0]['users'][0]
     if outbound['streamSettings']['security'] != 'none' or user.get('encryption','none') != 'none': return binary
