@@ -6,7 +6,7 @@ import sys
 import tempfile
 import urllib.error
 from pathlib import Path
-from unittest.mock import patch, MagicMock
+from unittest.mock import patch, MagicMock, Mock
 import unittest
 import waybridge as w
 
@@ -75,6 +75,16 @@ class SubscriptionDownloadTests(unittest.TestCase):
         with patch.object(w.urllib.request,'build_opener',return_value=opener), patch.object(w.urllib.request,'urlopen',return_value=response) as fallback:
             self.assertEqual(w.download('https://example.com/sub'),b'vless://example')
         fallback.assert_called_once()
+
+class XrayCompatibilityTests(unittest.TestCase):
+    def test_legacy_core_used_only_when_new_core_rejects_unencrypted_vless(self):
+        cfg={'outbounds':[{'streamSettings':{'security':'none'},'settings':{'vnext':[{'users':[{'encryption':'none'}]}]}}]}
+        failure=Mock(returncode=1,stdout=b'vless without TLS or other encryption is prohibited')
+        success=Mock(returncode=0)
+        with patch.object(w.shutil,'which',return_value='/system/xray'), patch.object(w.subprocess,'run',side_effect=[failure,success]):
+            self.assertEqual(w.compatible_xray('/private/xray',cfg,'/tmp/config.json'),'/system/xray')
+        with patch.object(w.shutil,'which',return_value='/system/xray'), patch.object(w.subprocess,'run',return_value=Mock(returncode=1,stdout=b'other error')):
+            self.assertEqual(w.compatible_xray('/private/xray',cfg,'/tmp/config.json'),'/private/xray')
 
 class WindowsCompatibilityTests(unittest.TestCase):
     def test_unicode_state_round_trip_and_legacy_console(self):

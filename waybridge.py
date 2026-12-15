@@ -221,6 +221,22 @@ def write_config(cfg):
     with os.fdopen(fd,'w') as f: json.dump(cfg,f)
     return path
 
+def compatible_xray(binary, cfg, path, announce=False):
+    # Recent Xray releases reject unencrypted VLESS to public servers.
+    # Keep an existing legacy profile usable when an older system core accepts it.
+    outbound=cfg['outbounds'][0]
+    user=outbound['settings']['vnext'][0]['users'][0]
+    if outbound['streamSettings']['security'] != 'none' or user.get('encryption','none') != 'none': return binary
+    fallback=shutil.which('xray')
+    if not fallback or os.path.realpath(fallback)==os.path.realpath(binary): return binary
+    result=subprocess.run([binary,'run','-test','-c',path],stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
+    if result.returncode == 0: return binary
+    if b'vless without TLS or other encryption is prohibited' not in result.stdout: return binary
+    previous=subprocess.run([fallback,'run','-test','-c',path],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+    if previous.returncode: return binary
+    if announce: print('This unencrypted server requires the older system Xray; using it for this connection.',flush=True)
+    return fallback
+
 def stop_process(process):
     if process.poll() is None:
         process.terminate()
@@ -235,7 +251,8 @@ def probe_node(node, binary):
     cfg={'log':{'loglevel':'none'}, 'inbounds':[{'listen':'127.0.0.1','port':port,'protocol':'http'}], 'outbounds':[parse(node['link'])]}
     path=write_config(cfg); process=None
     try:
-        process=subprocess.Popen([binary,'run','-c',path],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        selected_binary=compatible_xray(binary,cfg,path)
+        process=subprocess.Popen([selected_binary,'run','-c',path],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
         deadline=time.monotonic()+3
         while time.monotonic()<deadline:
             if process.poll() is not None: return -1
@@ -281,7 +298,8 @@ def run(state, test=False):
     if test:
         path=write_config(cfg)
         try:
-            result=subprocess.run([binary,'run','-test','-c',path])
+            selected_binary=compatible_xray(binary,cfg,path,announce=True)
+            result=subprocess.run([selected_binary,'run','-test','-c',path])
             if result.returncode: raise ValueError('Xray exited with status '+str(result.returncode))
         finally: os.unlink(path)
         return
@@ -289,8 +307,10 @@ def run(state, test=False):
     try:
         def start():
             nonlocal process,path
-            path=write_config(config(state))
-            process=subprocess.Popen([binary,'run','-c',path])
+            cfg=config(state)
+            path=write_config(cfg)
+            selected_binary=compatible_xray(binary,cfg,path,announce=True)
+            process=subprocess.Popen([selected_binary,'run','-c',path])
             print('Connecting: '+state['nodes'][state['selected']]['name'],flush=True)
         start()
         print('SOCKS5 %s:%s | HTTP %s:%s — Ctrl+C to stop' % (state['listen'],state['socks'],state['listen'],state['http']),flush=True)
