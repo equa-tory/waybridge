@@ -2,6 +2,7 @@ import base64
 import gzip
 import os
 import subprocess
+import socket
 import sys
 import tempfile
 import urllib.error
@@ -85,6 +86,55 @@ class XrayCompatibilityTests(unittest.TestCase):
             self.assertEqual(w.compatible_xray('/private/xray',cfg,'/tmp/config.json'),'/system/xray')
         with patch.object(w.shutil,'which',return_value='/system/xray'), patch.object(w.subprocess,'run',return_value=Mock(returncode=1,stdout=b'other error')):
             self.assertEqual(w.compatible_xray('/private/xray',cfg,'/tmp/config.json'),'/private/xray')
+    def test_tun_rejects_unsupported_unencrypted_server_clearly(self):
+        cfg={'inbounds':[{'protocol':'tun'}], 'outbounds':[{'streamSettings':{'security':'none'},'settings':{'vnext':[{'users':[{'encryption':'none'}]}]}}]}
+        failure=Mock(returncode=1,stdout=b'vless without TLS or other encryption is prohibited')
+        with patch.object(w.shutil,'which',return_value=None), patch.object(w.subprocess,'run',return_value=failure):
+            with self.assertRaisesRegex(ValueError,'select a TLS or REALITY server'):
+                w.compatible_xray('/private/xray',cfg,'/tmp/config.json')
+
+
+class TunTests(unittest.TestCase):
+    def test_tun_is_opt_in_and_configures_both_ip_families(self):
+        state={'nodes':[{'link':BASE+'type=tcp&security=tls'}], 'selected':0,'listen':'127.0.0.1','socks':2080,'http':2081}
+        self.assertFalse(any(i['protocol']=='tun' for i in w.config(state)['inbounds']))
+        with patch.object(w.platform,'system',return_value='Linux'):
+            cfg=w.config(state,tun=True)
+        tun=next(i for i in cfg['inbounds'] if i['protocol']=='tun')
+        self.assertEqual(tun['settings']['autoSystemRoutingTable'],['0.0.0.0/1','128.0.0.0/1','::/1','8000::/1'])
+        self.assertEqual(tun['settings']['autoOutboundsInterface'],'auto')
+        self.assertTrue(any(rule.get('outboundTag')=='direct' and '192.168.0.0/16' in rule.get('ip',[]) for rule in cfg['routing']['rules']))
+
+    def test_main_menu_option_two_starts_tun(self):
+        state={'nodes':[],'selected':0,'listen':'127.0.0.1','socks':2080,'http':2081}
+        with patch('builtins.input',side_effect=['2','0']), patch.object(w,'connect_tun') as connect:
+            w.menu(state)
+        connect.assert_called_once_with(state)
+
+    def test_tun_autostart_replaces_proxy_autostart(self):
+        state={'listen':'127.0.0.1','socks':2080,'http':2081,'ping_limit':500,'check_interval':60,'auto_switch':True,'start_connect':True,'start_tun':False}
+        with patch('builtins.input',side_effect=['8','0']), patch.object(w,'save'):
+            w.settings_menu(state)
+        self.assertTrue(state['start_tun'])
+        self.assertFalse(state['start_connect'])
+        with patch.object(w,'load',return_value=state), patch.object(w,'connect_tun') as connect, patch.object(w,'menu'), patch.object(sys,'argv',['waybridge.py']):
+            w.main()
+        connect.assert_called_once_with(state)
+
+    def test_proxy_autostart_replaces_tun_autostart(self):
+        state={'listen':'127.0.0.1','socks':2080,'http':2081,'ping_limit':500,'check_interval':60,'auto_switch':True,'start_connect':False,'start_tun':True}
+        with patch('builtins.input',side_effect=['7','0']), patch.object(w,'save'):
+            w.settings_menu(state)
+        self.assertTrue(state['start_connect'])
+        self.assertFalse(state['start_tun'])
+
+    def test_tun_rejects_an_occupied_proxy_port(self):
+        with socket.socket() as listener:
+            listener.bind(('127.0.0.1',0)); listener.listen()
+            state={'listen':'127.0.0.1','socks':listener.getsockname()[1],'http':2081}
+            with self.assertRaisesRegex(ValueError,'unavailable'):
+                w.require_free_proxy_ports(state)
+
 
 class WindowsCompatibilityTests(unittest.TestCase):
     def test_unicode_state_round_trip_and_legacy_console(self):
