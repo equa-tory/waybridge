@@ -312,6 +312,61 @@ def compatible_xray(binary, cfg, path, announce=False):
     if announce: print('This unencrypted server requires the older system Xray; using it for this connection.',flush=True)
     return fallback
 
+class MacScopedRoutes:
+    """Keep Xray's upstream reachable through the physical macOS interface."""
+    def __init__(self):
+        self.added=[]
+
+    def prepare(self, cfg):
+        result=subprocess.run(['netstat','-rn','-f','inet'],capture_output=True,text=True,check=True)
+        rows=[line.split() for line in result.stdout.splitlines() if line.split()]
+        header=next((row for row in rows if row[0]=='Destination' and 'Netif' in row),None)
+        if not header: raise ValueError('Cannot find macOS routing table columns')
+        index=header.index('Netif')
+        route=next((row for row in rows if row[0]=='default' and len(row)>index and not row[index].startswith('utun')),None)
+        if not route: raise ValueError('Cannot find a physical IPv4 default route on macOS')
+        gateway,interface=route[1],route[index]
+        outbound=cfg['outbounds'][0]
+        server=outbound['settings']['vnext'][0]
+        host,port=server['address'],server['port']
+        try:
+            entries=socket.getaddrinfo(host,port,socket.AF_INET,socket.SOCK_STREAM)
+        except socket.gaierror as e:
+            raise ValueError('Cannot resolve the proxy server to an IPv4 address for macOS TUN') from e
+        addresses=list(dict.fromkeys(entry[4][0] for entry in entries))
+        if not addresses: raise ValueError('macOS TUN needs an IPv4 address for the proxy server')
+        try:
+            for address in addresses:
+                existing=subprocess.run(['route','-n','get','-ifscope',interface,address],capture_output=True,text=True)
+                match=re.search(r'^\s*interface:\s*(\S+)',existing.stdout,re.M)
+                destination=re.search(r'^\s*destination:\s*(\S+)',existing.stdout,re.M)
+                scoped='IFSCOPE' in existing.stdout
+                # An unscoped default route works before TUN starts, but is shadowed
+                # by the tunnel's /1 routes. Only reuse a scoped host route.
+                if scoped and destination and destination.group(1)==address:
+                    if match and match.group(1)==interface: continue
+                    raise ValueError('A scoped route already exists on another interface')
+                args=['route','-n','add','-ifscope',interface,'-host',address,gateway]
+                added=subprocess.run(args,capture_output=True,text=True)
+                if added.returncode or 'add host ' not in added.stdout:
+                    raise ValueError('Could not add a scoped macOS route: '+(added.stderr or added.stdout).strip())
+                self.added.append((interface,address,gateway))
+            # Pin DNS to the addresses with routes without changing TLS SNI or HTTP Host.
+            if not re.fullmatch(r'\d+\.\d+\.\d+\.\d+',host):
+                cfg.setdefault('dns',{}).setdefault('hosts',{})[host]=addresses
+                outbound['streamSettings'].setdefault('sockopt',{})['domainStrategy']='ForceIPv4'
+            print('macOS: routed the proxy server through '+interface,flush=True)
+        except Exception:
+            self.close()
+            raise
+
+    def close(self):
+        while self.added:
+            interface,address,gateway=self.added.pop()
+            result=subprocess.run(['route','-n','delete','-ifscope',interface,'-host',address,gateway],capture_output=True,text=True)
+            if result.returncode or 'delete host ' not in result.stdout:
+                print('Could not remove macOS scoped route for %s: %s' % (address,(result.stderr or result.stdout).strip()),file=sys.stderr,flush=True)
+
 def stop_process(process):
     if process.poll() is None:
         process.terminate()
@@ -384,15 +439,30 @@ def run(state, test=False, tun=False):
             if result.returncode: raise ValueError('Xray exited with status '+str(result.returncode))
         finally: os.unlink(path)
         return
-    process=None; path=None
+    process=None; path=None; mac_routes=None
     try:
         def start():
-            nonlocal process,path
+            nonlocal process,path,mac_routes
             cfg=config(state,tun=tun)
+            if tun and platform.system()=='Darwin':
+                mac_routes=MacScopedRoutes()
+                mac_routes.prepare(cfg)
             path=write_config(cfg)
             selected_binary=compatible_xray(binary,cfg,path,announce=True)
             process=subprocess.Popen([selected_binary,'run','-c',path])
             print('Connecting: '+state['nodes'][state['selected']]['name'],flush=True)
+        def stop():
+            nonlocal process,path,mac_routes
+            try:
+                if process: stop_process(process)
+            finally:
+                process=None
+                try:
+                    if path and os.path.exists(path): os.unlink(path)
+                finally:
+                    path=None
+                    if mac_routes: mac_routes.close()
+                    mac_routes=None
         start()
         if tun: print('Starting system-wide TUN; local network routes remain direct.',flush=True)
         print('SOCKS5 %s:%s | HTTP %s:%s — Ctrl+C to stop' % (state['listen'],state['socks'],state['listen'],state['http']),flush=True)
@@ -409,7 +479,7 @@ def run(state, test=False, tun=False):
                 if tun:
                     # Standalone probes must not accidentally traverse the active tunnel.
                     print('Pausing TUN while testing alternative servers.',flush=True)
-                    stop_process(process); os.unlink(path); path=None
+                    stop()
                 try:
                     ping_all(state,binary)
                     candidate=best_alternative(state,ping)
@@ -422,13 +492,12 @@ def run(state, test=False, tun=False):
                     if tun: start()
                     continue
                 if not tun:
-                    stop_process(process); os.unlink(path); path=None
+                    stop()
                 state['selected']=candidate; save(state)
                 print('Switching to a better server; existing connections will reconnect.',flush=True)
                 start()
     finally:
-        if process: stop_process(process)
-        if path and os.path.exists(path): os.unlink(path)
+        stop()
 
 def category(state,node):
     source=node.get('source')

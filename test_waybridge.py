@@ -136,6 +136,66 @@ class TunTests(unittest.TestCase):
                 w.require_free_proxy_ports(state)
 
 
+class MacScopedRouteTests(unittest.TestCase):
+    def test_scoped_route_is_added_and_removed_with_pinned_dns(self):
+        cfg={'outbounds':[{'settings':{'vnext':[{'address':'vpn.example','port':443}]},'streamSettings':{}}]}
+        calls=[]
+        def command(args, **kwargs):
+            calls.append(args)
+            if args[0]=='netstat': return Mock(returncode=0,stdout='Destination Gateway Flags Netif Expire\ndefault 192.168.1.1 UGSc en0\n',stderr='')
+            if 'get' in args: return Mock(returncode=0,stdout='',stderr='route: not in table')
+            if 'add' in args: return Mock(returncode=0,stdout='add host 203.0.113.8: gateway 192.168.1.1',stderr='')
+            return Mock(returncode=0,stdout='delete host 203.0.113.8: gateway 192.168.1.1',stderr='')
+        addr=(socket.AF_INET,socket.SOCK_STREAM,6,'',('203.0.113.8',443))
+        with patch.object(w.subprocess,'run',side_effect=command), patch.object(w.socket,'getaddrinfo',return_value=[addr]):
+            routes=w.MacScopedRoutes();routes.prepare(cfg);routes.close()
+        self.assertEqual(cfg['dns']['hosts']['vpn.example'],['203.0.113.8'])
+        self.assertEqual(cfg['outbounds'][0]['streamSettings']['sockopt']['domainStrategy'],'ForceIPv4')
+        self.assertTrue(any('add' in c and '-ifscope' in c for c in calls))
+        self.assertTrue(any('delete' in c and '-ifscope' in c for c in calls))
+
+    def test_unscoped_default_route_does_not_prevent_host_route(self):
+        cfg={'outbounds':[{'settings':{'vnext':[{'address':'vpn.example','port':443}]},'streamSettings':{}}]}
+        calls=[]
+        def command(args, **kwargs):
+            calls.append(args)
+            if args[0]=='netstat': return Mock(returncode=0,stdout='Destination Gateway Flags Netif Expire\ndefault 192.168.1.1 UGSc en0\n',stderr='')
+            if 'get' in args: return Mock(returncode=0,stdout='destination: default\ninterface: en0\nflags: <UP,GATEWAY,GLOBAL>\n',stderr='')
+            if 'add' in args: return Mock(returncode=0,stdout='add host 203.0.113.8: gateway 192.168.1.1',stderr='')
+            return Mock(returncode=0,stdout='delete host 203.0.113.8: gateway 192.168.1.1',stderr='')
+        addr=(socket.AF_INET,socket.SOCK_STREAM,6,'',('203.0.113.8',443))
+        with patch.object(w.subprocess,'run',side_effect=command), patch.object(w.socket,'getaddrinfo',return_value=[addr]):
+            routes=w.MacScopedRoutes();routes.prepare(cfg);routes.close()
+        self.assertTrue(any('add' in c for c in calls))
+
+    def test_partial_route_failure_rolls_back_added_route(self):
+        cfg={'outbounds':[{'settings':{'vnext':[{'address':'vpn.example','port':443}]},'streamSettings':{}}]}
+        calls=[]
+        def command(args, **kwargs):
+            calls.append(args)
+            if args[0]=='netstat': return Mock(returncode=0,stdout='Destination Gateway Flags Netif Expire\ndefault 192.168.1.1 UGSc en0\n',stderr='')
+            if 'get' in args: return Mock(returncode=0,stdout='',stderr='route: not in table')
+            if 'add' in args and '203.0.113.8' in args: return Mock(returncode=0,stdout='add host 203.0.113.8: gateway 192.168.1.1',stderr='')
+            if 'add' in args: return Mock(returncode=1,stdout='',stderr='route failed')
+            return Mock(returncode=0,stdout='delete host 203.0.113.8: gateway 192.168.1.1',stderr='')
+        addr=lambda ip:(socket.AF_INET,socket.SOCK_STREAM,6,'',(ip,443))
+        with patch.object(w.subprocess,'run',side_effect=command), patch.object(w.socket,'getaddrinfo',return_value=[addr('203.0.113.8'),addr('203.0.113.9')]):
+            routes=w.MacScopedRoutes()
+            with self.assertRaisesRegex(ValueError,'route failed'): routes.prepare(cfg)
+        self.assertTrue(any('delete' in c and '203.0.113.8' in c for c in calls))
+        self.assertEqual(routes.added,[])
+
+    def test_existing_scoped_route_is_not_deleted(self):
+        cfg={'outbounds':[{'settings':{'vnext':[{'address':'vpn.example','port':443}]},'streamSettings':{}}]}
+        def command(args, **kwargs):
+            if args[0]=='netstat': return Mock(returncode=0,stdout='Destination Gateway Flags Netif Expire\ndefault 192.168.1.1 UGSc en0\n',stderr='')
+            if 'get' in args: return Mock(returncode=0,stdout='destination: 203.0.113.8\ninterface: en0\nflags: <UP,HOST,IFSCOPE>\n',stderr='')
+            self.fail('Existing route must not be changed')
+        addr=(socket.AF_INET,socket.SOCK_STREAM,6,'',('203.0.113.8',443))
+        with patch.object(w.subprocess,'run',side_effect=command), patch.object(w.socket,'getaddrinfo',return_value=[addr]):
+            routes=w.MacScopedRoutes();routes.prepare(cfg);routes.close()
+        self.assertEqual(routes.added,[])
+
 class WindowsCompatibilityTests(unittest.TestCase):
     def test_unicode_state_round_trip_and_legacy_console(self):
         with tempfile.TemporaryDirectory() as directory:
