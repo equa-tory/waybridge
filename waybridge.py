@@ -255,7 +255,10 @@ def require_free_proxy_ports(state):
         addresses=socket.getaddrinfo(host,int(state[key]),type=socket.SOCK_STREAM)
         family,socktype,proto,_,address=addresses[0]
         try:
-            with socket.socket(family,socktype,proto) as probe: probe.bind(address)
+            with socket.socket(family,socktype,proto) as probe:
+                    if os.name == 'posix':
+                        probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                    probe.bind(address)
         except OSError as e:
             raise ValueError('%s port %s is unavailable; stop the other Waybridge instance or change the port' % (key.upper(),state[key])) from e
 
