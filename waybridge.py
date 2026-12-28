@@ -15,10 +15,12 @@ import re
 import shutil
 import signal
 import socket
+import ssl
 import time
 import subprocess
 import sys
 import tempfile
+import threading
 import urllib.parse
 import urllib.error
 import urllib.request
@@ -246,18 +248,30 @@ PROBE_URL = 'https://www.cloudflare.com/cdn-cgi/trace'
 PROBE_TIMEOUT = 8
 SCAN_INTERVAL = 600
 
-def probe_http(host, port, timeout=PROBE_TIMEOUT):
+def probe_http(host, port, scan, timeout=PROBE_TIMEOUT):
     url=urllib.parse.urlsplit(PROBE_URL)
-    conn=http.client.HTTPSConnection(host, port, timeout=timeout)
+    context=ssl.create_default_context()
+    conn=http.client.HTTPConnection(host, port, timeout=timeout)
     conn.set_tunnel(url.hostname, url.port or 443)
+    with scan.lock:
+        if scan.cancelled: return -1
+        scan.connections.add(conn)
     started=time.monotonic()
     try:
+        conn.connect()
+        # Publish the TLS socket before the handshake so Esc can interrupt it.
+        with scan.lock:
+            if scan.cancelled: return -1
+            conn.sock=context.wrap_socket(conn.sock,server_hostname=url.hostname,do_handshake_on_connect=False)
+        conn.sock.do_handshake()
         conn.request('GET', url.path or '/', headers={'Host':url.netloc, 'Connection':'close'})
         response=conn.getresponse()
         if not 200 <= response.status < 400: return -1
         return max(1, round((time.monotonic()-started)*1000))
     except (OSError, http.client.HTTPException, ValueError): return -1
-    finally: conn.close()
+    finally:
+        with scan.lock: scan.connections.remove(conn)
+        conn.close()
 
 def write_config(cfg):
     DATA.mkdir(parents=True,mode=0o700,exist_ok=True)
@@ -271,9 +285,15 @@ def require_free_proxy_ports(state):
         addresses=socket.getaddrinfo(host,int(state[key]),type=socket.SOCK_STREAM)
         family,socktype,proto,_,address=addresses[0]
         try:
-            with socket.socket(family,socktype,proto) as probe: probe.bind(address)
+            with socket.socket(family,socktype,proto) as probe:
+                # Match Xray's Unix listeners so closed sessions in TIME_WAIT
+                # don't block a switch. Windows allows sharing live ports with this flag.
+                if os.name=='posix':
+                    probe.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
+                probe.bind(address)
         except OSError as e:
-            raise ValueError('%s port %s is unavailable; stop the other Waybridge instance or change the port' % (key.upper(),state[key])) from e
+            setting=2 if key=='socks' else 3
+            raise ValueError('%s %s unavailable · S → %d to change port' % (key.upper(),state[key],setting)) from e
 
 def require_tun_xray(binary):
     result=subprocess.run([binary,'version'],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True)
@@ -399,7 +419,7 @@ def wait_for_listener(process,host,port):
         except OSError: time.sleep(.05)
     raise ValueError('Xray did not open the HTTP listener')
 
-def probe_node(node, binary):
+def probe_node(node, binary, scan):
     # Xray binds a loopback-only temporary HTTP listener for each test.
     with socket.socket() as sock:
         sock.bind(('127.0.0.1',0)); port=sock.getsockname()[1]
@@ -407,37 +427,59 @@ def probe_node(node, binary):
     with ExitStack() as cleanup:
         process=launch_xray(cfg,binary,cleanup,quiet=True)
         wait_for_listener(process,'127.0.0.1',port)
-        return probe_http('127.0.0.1',port)
+        return probe_http('127.0.0.1',port,scan)
 
 class Scan:
-    """Collect results off the UI thread, then publish the whole ranking at once."""
+    """Only the dashboard thread publishes results, including partial scans."""
     def __init__(self,state,binary,listener=None,active_only=False):
         self.pool=concurrent.futures.ThreadPoolExecutor(max_workers=6)
         self.jobs={}
+        self.results=[]
+        self.lock=threading.Lock()
+        self.connections=set()
+        self.cancelled=False
         self.active_only=active_only
         for i,node in enumerate(state['nodes']):
             if listener and i==state['selected']:
-                future=self.pool.submit(probe_http,listener_host(listener),int(listener['http']))
+                future=self.pool.submit(probe_http,listener_host(listener),int(listener['http']),self)
             elif active_only:
                 continue
             else:
-                future=self.pool.submit(probe_node,node,binary)
+                future=self.pool.submit(probe_node,node,binary,self)
             self.jobs[future]=i
 
     def progress(self):
-        return sum(f.done() for f in self.jobs),len(self.jobs)
+        return len(self.results),len(self.results)+len(self.jobs)
 
-    def finish(self,state):
-        for future,i in self.jobs.items():
+    def collect(self,state):
+        previous=len(self.results)
+        for future in list(self.jobs):
+            if not future.done(): continue
+            i=self.jobs.pop(future)
             try: ping=future.result()
             except Exception: ping=-1
             state['nodes'][i]['ping']=ping
+            self.results.append((i,ping))
+        return len(self.results)!=previous
+
+    def finish(self,state):
+        if self.jobs:
+            concurrent.futures.wait(self.jobs)
+            self.collect(state)
         if not self.active_only:
             state['last_scan']=time.time()
             save(state)
 
     def close(self):
         for job in self.jobs: job.cancel()
+        # Interrupt only the scan's HTTP requests. Each probe owns its own cleanup.
+        with self.lock:
+            self.cancelled=True
+            for conn in self.connections:
+                sock=conn.sock
+                if sock is not None:
+                    try: sock.shutdown(socket.SHUT_RDWR)
+                    except OSError: pass
         self.pool.shutdown(wait=False)
 
 def ping_all(state):
@@ -523,7 +565,8 @@ def launch_xray(cfg,binary,cleanup,quiet=False):
     cleanup.callback(os.unlink,path)
     selected_binary=compatible_xray(binary,cfg,path,announce=not quiet)
     output=subprocess.DEVNULL if quiet else None
-    process=subprocess.Popen([selected_binary,'run','-c',path],stdout=output,stderr=output)
+    flags=subprocess.CREATE_NO_WINDOW if quiet and os.name=='nt' else 0
+    process=subprocess.Popen([selected_binary,'run','-c',path],stdout=output,stderr=output,creationflags=flags)
     cleanup.callback(stop_process,process)
     return process
 
@@ -618,9 +661,14 @@ def settings_menu(state):
         print('6. Auto-switch:          %s (experimental)' % ('on' if state['auto_switch'] else 'off'))
         print('7. Proxy on startup:     %s' % ('on' if state['start_connect'] else 'off'))
         print('8. TUN on startup:       %s' % ('on' if state.get('start_tun',False) else 'off'))
+        print('9. Background startup (OS)')
         print('0. Back')
         choice=input('> ').strip()
         if choice=='0': return
+        if choice=='9':
+            import autostart
+            autostart.menu(DATA,Path(__file__).resolve())
+            continue
         if choice in ('6','7','8'):
             key={'6':'auto_switch','7':'start_connect','8':'start_tun'}[choice]
             state[key]=not state.get(key,False)
@@ -718,7 +766,9 @@ def menu(state):
         except Exception as e: print('Error:',e,file=sys.stderr)
 
 class Dashboard:
-    def __init__(self,state,tunnel=None):
+    def __init__(self,state,tunnel=None,use_worker=False):
+        self.use_worker=use_worker
+        self.session=None
         self.state=state
         self.process=tunnel
         self.tun=tunnel is not None
@@ -730,28 +780,132 @@ class Dashboard:
         self.cursor=state['selected']
         self.reorder()
 
+    def serve(self,client):
+        version=0
+        sent=0
+        while True:
+            action,index=client.read(256)
+            if action in ('stop','detach'):
+                if action=='stop': self.disconnect()
+                client.send('ok')
+                return action=='detach'
+            try:
+                previous=self.scan
+                if action=='connect':
+                    if not isinstance(index,int) or not 0<=index<len(self.order):
+                        raise ValueError('Unknown server')
+                    self.connect(index)
+                    version+=1
+                elif action=='reload':
+                    updated=load()
+                    if updated['nodes']!=self.state['nodes']: self.cancel_scan()
+                    self.state.clear()
+                    self.state.update(updated)
+                    self.reorder()
+                    version+=1
+                elif action=='scan':
+                    self.rescan()
+                elif action=='cancel':
+                    self.stop_scan()
+                    version+=1
+                elif action!='status':
+                    raise ValueError('Unknown request')
+                before=self.scan
+                self.tick()
+                if before and before!=self.scan: version+=1
+                if self.monitor is None: raise ValueError('No proxy is running')
+                # On attach include all results so far, then send only new samples.
+                if self.scan is not previous: sent=0
+                results=self.scan.results if self.scan else []
+                reply=dict(version=version,listener=self.monitor.listener,full=self.monitor.full,
+                           updates=results[sent:],
+                           progress=self.scan.progress() if self.scan else None)
+                sent=len(results)
+            except Exception as e:
+                reply={'error':str(e),'running':self.active is not None}
+            client.send(reply)
+            if self.active is None: return False
+
+    def sync(self,action='status',index=None):
+        session=self.session
+        try:
+            changed=session.request(action,index)
+        except (EOFError,OSError,ValueError) as error:
+            if session.closed:
+                self.session=self.monitor=self.scan=None
+            raise ValueError(str(error) or 'Background connection lost') from error
+        self.monitor=session
+        self.scan=session if session.scanning else None
+        if changed:
+            focused=self.state['nodes'][self.cursor] if self.order else None
+            self.state=load()
+            self.cursor=find_node(self.state['nodes'],focused,self.state['selected'])
+            self.reorder()
+        if session.updates:
+            for i,ping in session.updates: self.state['nodes'][i]['ping']=ping
+            self.order=server_order(self.state)
+
+    def attach(self,channel):
+        import background
+        self.session=background.Session(channel)
+        self.sync()
+        self.cursor=self.state['selected']
+
+    def rescan(self):
+        if self.session:
+            self.sync('scan')
+            return
+        if self.scan and not self.scan.active_only: return
+        self.cancel_scan()
+        self.scan=self.monitor.start(manual=True) if self.monitor else Scan(self.state,xray())
+
     @property
     def active(self):
-        return self.state['selected'] if self.process is not None else None
+        return self.state['selected'] if self.session or self.process is not None else None
 
     def reorder(self):
         self.order=server_order(self.state)
         self.groups=[category(self.state,node)[1] for node in self.state['nodes']]
 
     def cancel_scan(self):
-        if self.scan:
+        if self.scan and not self.session:
             self.scan.close()
             # Running probes can finish after cancellation. Keep them out of TUN.
             self.pending=[f for f in self.pending+list(self.scan.jobs) if not f.done()]
             self.scan=None
 
-    def disconnect(self):
+    def stop_scan(self):
+        if not self.scan: return
+        if self.session:
+            self.sync('cancel')
+        else:
+            self.scan.collect(self.state)
+            measured=bool(self.scan.results)
+            self.cancel_scan()
+            if self.monitor: self.monitor.reset()
+            if measured:
+                self.order=server_order(self.state)
+                save(self.state)
+
+    def disconnect(self,detach=False):
+        if self.session:
+            session=self.session
+            self.session=self.monitor=self.scan=None
+            session.close(detach)
+            return
         self.cancel_scan()
         self.process=None
         self.monitor=None
         self.cleanup.close()
 
     def connect(self,index):
+        if self.use_worker:
+            import background
+            if not self.session:
+                self.stop_scan()
+                self.session=background.Session(background.start(Path(__file__).resolve(),DATA))
+            self.sync('connect',index)
+            return
         state=self.state
         cfg=config(dict(state,selected=index))
         binary=xray()
@@ -775,13 +929,18 @@ class Dashboard:
         else: self.connect(self.cursor)
 
     def tick(self):
+        if self.session:
+            self.sync()
+            return
         if self.process is not None and self.process.poll() is not None:
             code=self.process.returncode
             self.disconnect()
             raise ValueError('Xray exited with status %s' % code)
         if self.scan:
-            done,total=self.scan.progress()
-            if done!=total: return
+            changed=self.scan.collect(self.state)
+            if self.scan.jobs:
+                if changed: self.order=server_order(self.state)
+                return
             scan=self.scan
             self.scan=None
             candidate=None
@@ -827,18 +986,22 @@ class Dashboard:
             old=state['nodes'][self.active]['link'] if self.active is not None else None
             focused=state['nodes'][self.cursor] if self.order else None
             self.cancel_scan()
-            {'a':add_source,'b':remove_source,'u':refresh}[key](state)
+            {'a':add_source,'m':remove_source,'u':refresh}[key](state)
             self.cursor=find_node(state['nodes'],focused,state['selected'])
             self.reorder()
             if old and (not self.order or state['nodes'][self.active]['link']!=old):
                 self.disconnect()
                 self.notice='Active server removed'
+        if self.session: self.sync('reload')
 
     def interact(self,ui):
         with ui.screen():
             previous=None
             while True:
-                self.tick()
+                try: self.tick()
+                except (ValueError,OSError,subprocess.SubprocessError) as e:
+                    if self.tun: raise
+                    self.notice=str(e)
                 width,height=ui.geometry()
                 lines=ui.frame(self,width,height)
                 if lines!=previous:
@@ -853,15 +1016,25 @@ class Dashboard:
                 elif self.tun:
                     if key=='enter' and self.cursor==self.active: return 'q'
                     self.notice='Select the active server to disconnect'
-                elif key=='enter':
-                    if self.order and self.cursor!=self.active:
-                        ui.write('\033[H\033[2KConnecting…')
-                    self.toggle()
-                elif key=='r' and self.order:
-                    if self.scan and not self.scan.active_only: continue
-                    self.cancel_scan()
-                    self.scan=self.monitor.start(manual=True) if self.monitor else Scan(self.state,xray())
-                elif key in ('a','b','u','s','t'): return key
+                elif key in ('a','m','u','s','t'): return key
+                elif self.order:
+                    try:
+                        if key=='enter':
+                            if self.cursor!=self.active:
+                                ui.write('\033[H\033[2KConnecting…')
+                                previous=None
+                            self.toggle()
+                        elif key=='r':
+                            self.rescan()
+                        elif key=='esc' and self.scan:
+                            self.stop_scan()
+                            self.notice='Scan stopped'
+                        elif key=='b' and self.use_worker:
+                            if not self.session: self.connect(self.cursor)
+                            self.disconnect(detach=True)
+                            return 'background'
+                    except (ValueError,OSError,subprocess.SubprocessError) as e:
+                        self.notice=str(e)
 
     def run(self,ui,autostart=False):
         try:
@@ -875,6 +1048,9 @@ class Dashboard:
                             self.connect(self.cursor)
                     key=self.interact(ui)
                     if key=='q': return
+                    if key=='background':
+                        print('Proxy running in background. Start Waybridge again to return.')
+                        return
                     self.prompt(key)
                 except KeyboardInterrupt:
                     if self.tun or self.active is None: return
@@ -888,15 +1064,42 @@ class Dashboard:
 
 def main():
     p=argparse.ArgumentParser(description='Waybridge terminal proxy manager')
-    p.add_argument('command',nargs='?',choices=['menu','connect','tun','list','refresh','check','check-tun','ping','update-xray'])
+    p.add_argument('command',nargs='?',choices=['menu','connect','tun','list','refresh','check','check-tun','ping','update-xray','background'])
     p.add_argument('--interactive',action='store_true',help=argparse.SUPPRESS)
-    args=p.parse_args(); state=load()
+    p.add_argument('--worker',action='store_true',help=argparse.SUPPRESS)
+    p.add_argument('--home',help=argparse.SUPPRESS)
+    args=p.parse_args()
+    if args.home:
+        global DATA,STATE,LEGACY_DATA
+        DATA=Path(args.home).resolve()
+        os.environ['WAYBRIDGE_HOME']=str(DATA)
+        STATE=DATA/'state.json'
+        LEGACY_DATA=None
+    state=load()
+    if args.worker:
+        import background
+        return background.serve(DATA,Dashboard(state))
+    if args.command=='background':
+        import background
+        if not state['nodes']: raise ValueError('Add a server first')
+        view=Dashboard(state,use_worker=True)
+        channel=background.attach(DATA)
+        if channel: view.attach(channel)
+        else: view.connect(state['selected'])
+        view.disconnect(detach=True)
+        print('Proxy running in background.')
+        return
     if args.command is None:
         autostart=bool(state['nodes']) and (state['start_connect'] or state['start_tun'])
         if sys.stdin.isatty() and sys.stdout.isatty():
             import terminal_ui
             with terminal_ui.console() as supported:
-                if supported: return Dashboard(state).run(terminal_ui,autostart)
+                if supported:
+                    import background
+                    view=Dashboard(state,use_worker=True)
+                    channel=background.attach(DATA)
+                    if channel: view.attach(channel)
+                    return view.run(terminal_ui,autostart and not channel)
         if autostart:
             try:
                 if state['start_tun']: connect_tun(state)

@@ -5,3 +5,5 @@ __pycache__/
 /.state-*
 /.xray-*.json
 /bin/
+/.waybridge.lock
+/.waybridge-*

@@ -79,11 +79,14 @@ def read_key(timeout=.12):
         if key=='\033':
             seq=b''
             while len(seq)<8 and select.select([fd],[],[],.04)[0]:
-                seq+=os.read(fd,1)
+                char=os.read(fd,1)
+                if not char: break
+                seq+=char
                 if len(seq)>1 and 64<=seq[-1]<=126: break
-            return {b'[A':'up',b'OA':'up',b'[B':'down',b'OB':'down',
+            return {b'':'esc',b'[A':'up',b'OA':'up',b'[B':'down',b'OB':'down',
                     b'[H':'home',b'OH':'home',b'[F':'end',b'OF':'end',
                     b'[5~':'pgup',b'[6~':'pgdn'}.get(seq)
+    if key=='\033': return 'esc'
     if key in ('\r','\n'): return 'enter'
     if key in ('\x03','\x04'): return 'q'
     return key.lower()
@@ -121,7 +124,7 @@ def frame(view,width,height):
     state=view.state
     nodes=state['nodes']
     active=view.active
-    narrow=width<56
+    narrow=width<60
     title='WAYBRIDGE'
     status='Disconnected'
     if active is not None:
@@ -137,7 +140,7 @@ def frame(view,width,height):
         timer='Scan paused during TUN'
     elif view.scan:
         done,total=view.scan.progress()
-        timer='Checking %d / %d' % (done,total)
+        timer='Checking %d / %d   Esc Stop' % (done,total)
     else:
         last=state.get('last_scan')
         timer='Last scan '+time.strftime('%H:%M',time.localtime(last)) if last else 'No scan yet'
@@ -148,13 +151,15 @@ def frame(view,width,height):
     else:
         action='Disconnect' if active==view.cursor else ('Switch' if active is not None else 'Connect')
         if narrow:
-            help_lines=['↑↓ Move  Enter '+action+'  R Scan','A Add  S Setup  T TUN  Q Quit','U Refresh  B Subscriptions']
+            help_lines=['↑↓ Move  Enter '+action+'  R Scan','B Background   M Subscriptions','A Add  U Update  S Setup  T TUN  Q Quit']
         else:
             help_lines=['↑↓ Move    Enter '+action+'    R Scan    T TUN    Q Quit',
-                        'A Add    U Refresh    B Subscriptions    S Settings']
+                        'B Background   A Add   M Subscriptions   U Update   S Setup']
     if not nodes:
         help_lines=['A Add    S Settings    Q Quit']
-    footer=[DIM+'─'*width+RESET,ACCENT+fit(timer,width)+RESET]
+    footer=[DIM+'─'*width+RESET]
+    if not view.notice or view.scan:
+        footer.append(ACCENT+fit(timer,width)+RESET)
     if view.notice: footer.append(WARN+fit(view.notice,width)+RESET)
     for line in help_lines:
         footer.append(fit(line,width))

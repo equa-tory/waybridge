@@ -10,7 +10,7 @@ import sys
 import tempfile
 import urllib.error
 from pathlib import Path
-from unittest.mock import patch, MagicMock, Mock
+from unittest.mock import patch, MagicMock, Mock, ANY
 import unittest
 import waybridge as w
 import terminal_ui as ui
@@ -296,6 +296,27 @@ class ScanTests(unittest.TestCase):
                               'source':source,'transport':'raw','security':'tls'}
                              for name,source in [('Paris','https://one.example'),('Berlin','https://two.example')]]}
 
+    def test_cancel_interrupts_a_stalled_tls_handshake(self):
+        with socket.socket() as proxy:
+            proxy.bind(('127.0.0.1',0))
+            proxy.listen()
+            proxy.settimeout(3)
+            self.state['http']=proxy.getsockname()[1]
+            scan=w.Scan(self.state,'unused',self.state,active_only=True)
+            self.addCleanup(scan.close)
+            with proxy.accept()[0] as client:
+                client.settimeout(3)
+                request=b''
+                while b'\r\n\r\n' not in request:
+                    chunk=client.recv(4096)
+                    self.assertTrue(chunk)
+                    request+=chunk
+                self.assertTrue(request.startswith(b'CONNECT '))
+                client.sendall(b'HTTP/1.1 200 OK\r\n\r\n')
+                self.assertEqual(client.recv(1),b'\x16')
+                scan.close()
+                self.assertEqual(next(iter(scan.jobs)).result(timeout=2),-1)
+
     def test_periodic_scan_keeps_selected_proxy_even_on_failure(self):
         process=Mock()
         process.wait.side_effect=[subprocess.TimeoutExpired('xray',600),1]
@@ -303,8 +324,8 @@ class ScanTests(unittest.TestCase):
                 patch.object(w,'probe_node',return_value=25) as other, patch.object(w,'save') as save:
             self.assertEqual(w.monitor_proxy(self.state,'xray',process),1)
         self.assertEqual([c.kwargs['timeout'] for c in process.wait.call_args_list],[600,600])
-        active.assert_called_once_with('127.0.0.1',10809)
-        other.assert_called_once_with(self.state['nodes'][1],'xray')
+        active.assert_called_once_with('127.0.0.1',10809,ANY)
+        other.assert_called_once_with(self.state['nodes'][1],'xray',ANY)
         self.assertEqual([node['ping'] for node in self.state['nodes']],[-1,25])
         self.assertEqual(self.state['selected'],0)
         save.assert_called_once()
@@ -356,6 +377,54 @@ class DashboardTests(unittest.TestCase):
     def screen(self,width=79,height=21):
         return re.sub(r'\x1b\[[0-9;]*m','','\n'.join(ui.frame(self.view,width,height)))
 
+    @unittest.skipUnless(os.name=='posix','Unix socket reuse')
+    def test_listener_can_restart_after_http_close_but_not_while_live(self):
+        with socket.socket() as listener:
+            listener.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
+            listener.bind(('127.0.0.1',0))
+            listener.listen()
+            self.state.update(socks=0,http=listener.getsockname()[1])
+            with self.assertRaisesRegex(ValueError,'HTTP .* unavailable'):
+                w.require_free_proxy_ports(self.state)
+            with socket.create_connection(listener.getsockname(),timeout=2) as client:
+                listener.accept()[0].close()
+                self.assertEqual(client.recv(1),b'')
+        w.require_free_proxy_ports(self.state)
+
+    def test_connect_error_stays_on_screen_with_cursor_intact(self):
+        view=self.view
+        with patch.object(view,'connect',side_effect=ValueError('HTTP unavailable')), \
+                patch.object(ui,'screen',return_value=w.ExitStack()) as screen, patch.object(ui,'write'), \
+                patch.object(ui,'paint') as paint, patch.object(ui,'read_key',side_effect=['down','enter','q']):
+            view.run(ui)
+        screen.assert_called_once()
+        frame='\n'.join(paint.call_args.args[0])
+        self.assertIn('HTTP unavailable',frame)
+        self.assertIn('› Oslo',frame)
+        self.assertNotIn('●',frame)
+
+    def test_partial_scan_sorts_immediately_and_esc_keeps_previous_unfinished_pings(self):
+        view=self.view
+        jobs=[w.concurrent.futures.Future() for _ in self.state['nodes']]
+        with patch.object(w,'xray',return_value='fake'), patch.object(w.concurrent.futures.ThreadPoolExecutor,'submit',side_effect=jobs):
+            view.rescan()
+        jobs[0].set_result(15)
+        jobs[2].set_running_or_notify_cancel()
+        view.tick()
+        self.assertEqual(view.order,[2,1,0])
+        self.assertIn('Checking 1 / 3   Esc Stop',self.screen(43))
+        self.assertIn('› Paris',self.screen())
+        with patch.object(ui,'screen',return_value=w.ExitStack()), patch.object(ui,'paint'), \
+                patch.object(ui,'read_key',side_effect=['esc','q']), patch.object(w,'save') as save:
+            view.run(ui)
+        self.assertTrue(jobs[1].cancelled())
+        jobs[2].set_result(1)
+        view.tick()
+        save.assert_called_once_with(self.state)
+        self.assertIsNone(view.scan)
+        self.assertNotIn('last_scan',self.state)
+        self.assertEqual([n['ping'] for n in self.state['nodes']],[15,50,80])
+
     def test_enter_switches_then_disconnects_only_the_active_row(self):
         view=self.view
         self.assertNotIn('●',self.screen())
@@ -384,7 +453,7 @@ class DashboardTests(unittest.TestCase):
         view.move('down',10)
         self.assertEqual(view.cursor,2)
         view.monitor.full=0
-        with patch.object(w,'probe_http',return_value=30), patch.object(w,'probe_node',side_effect=lambda n,b: {'Berlin':-1,'Oslo':250}[n['name']]), patch.object(w,'save'):
+        with patch.object(w,'probe_http',return_value=30), patch.object(w,'probe_node',side_effect=lambda n,b,scan: {'Berlin':-1,'Oslo':250}[n['name']]), patch.object(w,'save'):
             view.tick()
             w.concurrent.futures.wait(view.scan.jobs,timeout=2)
             view.tick()
