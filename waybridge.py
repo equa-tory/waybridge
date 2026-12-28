@@ -5,6 +5,7 @@ import base64
 import gzip
 import hashlib
 import concurrent.futures
+from contextlib import ExitStack
 import http.client
 import io
 import json
@@ -33,7 +34,10 @@ if os.name == 'posix' and os.geteuid() == 0 and os.environ.get('SUDO_UID'):
     OWNER_UID = int(os.environ['SUDO_UID'])
     OWNER_GID = int(os.environ['SUDO_GID'])
     USER_HOME = Path(pwd.getpwuid(OWNER_UID).pw_dir)
-DATA = Path(os.environ.get('WAYBRIDGE_HOME', Path(os.environ.get('XDG_DATA_HOME', USER_HOME/'.local/share'))/'waybridge'))
+DATA = Path(os.environ.get('WAYBRIDGE_HOME', Path(__file__).resolve().parent))
+LEGACY_DATA = None
+if 'WAYBRIDGE_HOME' not in os.environ:
+    LEGACY_DATA = Path(os.environ.get('XDG_DATA_HOME', USER_HOME/'.local/share'))/'waybridge'
 
 def restore_owner(path):
     if OWNER_UID is not None:
@@ -43,9 +47,9 @@ STATE = DATA/'state.json'
 LIMIT = 4 * 1024 * 1024
 
 def save(state):
-    DATA.mkdir(mode=0o700, parents=True, exist_ok=True)
-    os.chmod(DATA, 0o700)
-    restore_owner(DATA)
+    if not DATA.exists():
+        DATA.mkdir(mode=0o700, parents=True, exist_ok=True)
+        restore_owner(DATA)
     fd, name = tempfile.mkstemp(dir=DATA, prefix='.state-')
     try:
         with os.fdopen(fd, 'w', encoding='utf-8') as f:
@@ -56,12 +60,15 @@ def save(state):
         if os.path.exists(name): os.unlink(name)
 
 def load():
-    state = json.loads(STATE.read_text(encoding='utf-8')) if STATE.exists() else {'sources': [], 'nodes': [], 'selected': 0, 'listen': '0.0.0.0', 'socks': 2080, 'http': 2081}
-    state.setdefault('ping_limit', 500)
-    state.setdefault('check_interval', 60)
-    state.setdefault('auto_switch', True)
-    state.setdefault('start_connect', False)
-    state.setdefault('start_tun', False)
+    state = {'sources': [], 'nodes': [], 'selected': 0, 'listen': '0.0.0.0',
+             'socks': 10808, 'http': 10809, 'ping_limit': 500, 'check_interval': 60,
+             'auto_switch': False, 'start_tun': False}
+    path = STATE
+    if not path.exists() and LEGACY_DATA:
+        path = LEGACY_DATA/'state.json'
+    if path.exists():
+        state.update(json.loads(path.read_text(encoding='utf-8')))
+    state.setdefault('start_connect', not state['start_tun'])
     return state
 
 def download(url):
@@ -171,6 +178,8 @@ def xray(update=False):
     dest=DATA/'bin'/exe
     if not update:
         if dest.exists(): return str(dest)
+        if LEGACY_DATA and (LEGACY_DATA/'bin'/exe).exists():
+            return str(LEGACY_DATA/'bin'/exe)
         found=shutil.which('xray')
         if found: return found
     arch={'x86_64':'64','amd64':'64','aarch64':'arm64-v8a','arm64':'arm64-v8a','armv7l':'arm32-v7a'}.get(platform.machine().lower())
@@ -229,6 +238,7 @@ def config(state, tun=False):
 # Latency is elapsed time until an HTTPS response through the actual proxy.
 PROBE_URL = 'https://www.cloudflare.com/cdn-cgi/trace'
 PROBE_TIMEOUT = 8
+SCAN_INTERVAL = 600
 
 def probe_http(host, port, timeout=PROBE_TIMEOUT):
     url=urllib.parse.urlsplit(PROBE_URL)
@@ -396,19 +406,29 @@ def probe_node(node, binary):
         if process: stop_process(process)
         os.unlink(path)
 
-def ping_all(state, binary=None):
+def ping_all(state, binary=None, connected=False):
     if not state['nodes']: raise ValueError('No servers to check')
     binary=binary or xray()
     print('Checking %d servers through the VPN (this may take a while)...' % len(state['nodes']),flush=True)
     with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
-        futures={pool.submit(probe_node,node,binary):i for i,node in enumerate(state['nodes'])}
+        futures={}
+        for i,node in enumerate(state['nodes']):
+            if connected and i == state['selected']:
+                future=pool.submit(probe_http,listener_host(state),int(state['http']))
+            else:
+                future=pool.submit(probe_node,node,binary)
+            futures[future]=i
         done=0
-        for future in concurrent.futures.as_completed(futures):
-            i=futures[future]
-            try: state['nodes'][i]['ping']=future.result()
-            except Exception: state['nodes'][i]['ping']=-1
-            done+=1
-            print('\rChecked %d/%d' % (done,len(futures)),end='',flush=True)
+        try:
+            for future in concurrent.futures.as_completed(futures):
+                i=futures[future]
+                try: state['nodes'][i]['ping']=future.result()
+                except Exception: state['nodes'][i]['ping']=-1
+                done+=1
+                print('\rChecked %d/%d' % (done,len(futures)),end='',flush=True)
+        except KeyboardInterrupt:
+            for future in futures: future.cancel()
+            raise
     print()
     save(state)
 
@@ -422,6 +442,36 @@ def best_alternative(state, current_ping):
 def listener_host(state):
     host=state['listen']
     return {'0.0.0.0':'127.0.0.1','::':'::1','[::]':'::1'}.get(host,host)
+
+def monitor_proxy(state, binary, process):
+    # Only experimental switching needs extra checks between full scans.
+    switching=state['auto_switch']
+    remaining=SCAN_INTERVAL
+    while True:
+        wait=min(remaining,state['check_interval']) if switching else remaining
+        started=time.monotonic()
+        try: return process.wait(timeout=wait)
+        except subprocess.TimeoutExpired: pass
+        if wait < remaining:
+            ping=probe_http(listener_host(state),int(state['http']))
+            remaining-=time.monotonic()-started
+            if remaining > 0 and 0 <= ping < state['ping_limit']: continue
+        remaining=SCAN_INTERVAL
+        try:
+            ping_all(state,binary,connected=True)
+        except Exception as e:
+            print('Could not check servers: %s' % e,flush=True)
+            continue
+        if sys.stdout.isatty(): show(state)
+        current=state['nodes'][state['selected']]
+        ping=current['ping']
+        print('Proxy: %s  %s' % (current['name'],latency_label(ping)),flush=True)
+        if switching and (ping < 0 or ping >= state['ping_limit']):
+            candidate=best_alternative(state,ping)
+            if candidate is not None:
+                state['selected']=candidate
+                save(state)
+                return None
 
 def run(state, test=False, tun=False):
     cfg=config(state,tun=tun); binary=xray()
@@ -439,65 +489,31 @@ def run(state, test=False, tun=False):
             if result.returncode: raise ValueError('Xray exited with status '+str(result.returncode))
         finally: os.unlink(path)
         return
-    process=None; path=None; mac_routes=None
-    try:
-        def start():
-            nonlocal process,path,mac_routes
-            cfg=config(state,tun=tun)
+    while True:
+        with ExitStack() as cleanup:
             if tun and platform.system()=='Darwin':
                 mac_routes=MacScopedRoutes()
+                cleanup.callback(mac_routes.close)
                 mac_routes.prepare(cfg)
             path=write_config(cfg)
+            cleanup.callback(os.unlink,path)
             selected_binary=compatible_xray(binary,cfg,path,announce=True)
             process=subprocess.Popen([selected_binary,'run','-c',path])
+            cleanup.callback(stop_process,process)
+            if sys.stdout.isatty(): show(state)
             print('Connecting: '+state['nodes'][state['selected']]['name'],flush=True)
-        def stop():
-            nonlocal process,path,mac_routes
-            try:
-                if process: stop_process(process)
-            finally:
-                process=None
-                try:
-                    if path and os.path.exists(path): os.unlink(path)
-                finally:
-                    path=None
-                    if mac_routes: mac_routes.close()
-                    mac_routes=None
-        start()
-        if tun: print('Starting system-wide TUN; local network routes remain direct.',flush=True)
-        print('SOCKS5 %s:%s | HTTP %s:%s — Ctrl+C to stop' % (state['listen'],state['socks'],state['listen'],state['http']),flush=True)
-        interval=state.get('check_interval',60)
-        while True:
-            try: code=process.wait(timeout=interval)
-            except subprocess.TimeoutExpired: code=None
+            if tun: print('Starting system-wide TUN; local network routes remain direct.',flush=True)
+            else:
+                switching='on (experimental)' if state['auto_switch'] else 'off'
+                print('Scan every %d min  |  Auto-switch: %s' % (SCAN_INTERVAL//60,switching))
+            show_listeners(state)
+            print('Ctrl+C to stop',flush=True)
+            # Standalone probes would traverse TUN. Never pause it for a scan.
+            code=process.wait() if tun else monitor_proxy(state,binary,process)
             if code is not None:
                 raise ValueError('Xray exited with status %s; check listener ports and Xray output' % code)
-            ping=probe_http(listener_host(state),int(state['http']))
-            state['nodes'][state['selected']]['ping']=ping; save(state)
-            print('Current VPN latency: %s' % (str(ping)+' ms' if ping>=0 else '-1 (unreachable)'),flush=True)
-            if state.get('auto_switch',True) and (ping < 0 or ping >= state.get('ping_limit',500)):
-                if tun:
-                    # Standalone probes must not accidentally traverse the active tunnel.
-                    print('Pausing TUN while testing alternative servers.',flush=True)
-                    stop()
-                try:
-                    ping_all(state,binary)
-                    candidate=best_alternative(state,ping)
-                except Exception as e:
-                    print('Could not check alternatives: %s' % e,flush=True)
-                    if tun: start()
-                    continue
-                if candidate is None:
-                    print('No better working server found; keeping the current server.',flush=True)
-                    if tun: start()
-                    continue
-                if not tun:
-                    stop()
-                state['selected']=candidate; save(state)
-                print('Switching to a better server; existing connections will reconnect.',flush=True)
-                start()
-    finally:
-        stop()
+        print('Switching servers (experimental). Active connections will be interrupted.',flush=True)
+        cfg=config(state)
 
 def category(state,node):
     source=node.get('source')
@@ -508,16 +524,30 @@ def category(state,node):
         return index, label or ('Link %d' % (index+1) if source.startswith('vless://') else 'Subscription %d (%s)' % (index+1,urllib.parse.urlsplit(source).hostname))
     return len(state['sources']), 'Other'
 
+def latency_label(ping):
+    if ping is None: return 'untested'
+    return 'failed' if ping < 0 else '%d ms' % ping
+
+def show_listeners(state):
+    print('%s  |  SOCKS5 %s  HTTP %s' % (state['listen'],state['socks'],state['http']))
+
 def show(state):
-    nodes=list(enumerate(state['nodes']))
-    nodes.sort(key=lambda pair:(category(state,pair[1])[0], pair[1].get('ping') is None or pair[1].get('ping',-1)<0, pair[1].get('ping',0) if pair[1].get('ping',-1)>0 else 0))
-    last=None
-    for i,n in nodes:
-        group=category(state,n)
-        if group!=last: print('\n'+group[1]); last=group
-        ping=n.get('ping')
-        label='untested' if ping is None else ('-1' if ping<0 else '%d ms' % ping)
-        print('%s %3d. %-30s  %s  [%s / %s]' % ('*' if i==state['selected'] else ' ',i+1,n['name'],label,n['transport'],n['security']))
+    # Sort the view only. Menu numbers always refer to the saved list.
+    def order(pair):
+        ping=pair[1].get('ping')
+        return -ping if ping is not None and ping >= 0 else float('-inf')
+
+    if not state['nodes']:
+        print('No servers yet. Choose 4 in the menu to add a link.')
+        return
+    print('\nServers  (* selected, fastest last)')
+    width=shutil.get_terminal_size().columns if sys.stdout.isatty() else None
+    for i,node in sorted(enumerate(state['nodes']),key=order):
+        marker='*' if i==state['selected'] else ' '
+        row='%s %3d. %8s  %s  %s' % (
+            marker,i+1,latency_label(node.get('ping')),node['name'],category(state,node)[1])
+        details='  [%s / %s]' % (node['transport'],node['security'])
+        print(row+details if width is None or (width>=60 and len(row+details)<=width) else row)
 
 def settings_menu(state):
     while True:
@@ -526,8 +556,8 @@ def settings_menu(state):
         print('2. SOCKS5 port:          %s' % state['socks'])
         print('3. HTTP port:            %s' % state['http'])
         print('4. Switch threshold:     %s ms' % state['ping_limit'])
-        print('5. Check interval:       %s seconds' % state['check_interval'])
-        print('6. Automatic switching:  %s' % ('on' if state['auto_switch'] else 'off'))
+        print('5. Switch checks:        %s seconds' % state['check_interval'])
+        print('6. Auto-switch:          %s (experimental)' % ('on' if state['auto_switch'] else 'off'))
         print('7. Proxy on startup:     %s' % ('on' if state['start_connect'] else 'off'))
         print('8. TUN on startup:       %s' % ('on' if state.get('start_tun',False) else 'off'))
         print('0. Back')
@@ -559,7 +589,9 @@ def settings_menu(state):
 def connect_tun(state):
     if os.name == 'posix' and os.geteuid() != 0:
         print('TUN needs administrator privileges; sudo may ask for your password.',flush=True)
-        args=['sudo','--','env','WAYBRIDGE_HOME='+str(DATA.resolve())]
+        args=['sudo','--','env']
+        if 'WAYBRIDGE_HOME' in os.environ: args.append('WAYBRIDGE_HOME='+str(DATA.resolve()))
+        elif 'XDG_DATA_HOME' in os.environ: args.append('XDG_DATA_HOME='+os.environ['XDG_DATA_HOME'])
         if os.environ.get('XRAY_BIN'): args.append('XRAY_BIN='+os.environ['XRAY_BIN'])
         args.extend([sys.executable,os.path.abspath(__file__),'tun'])
         result=subprocess.run(args)
@@ -570,11 +602,16 @@ def connect_tun(state):
 
 def menu(state):
     while True:
-        current=state['nodes'][state['selected']]['name'] if state['nodes'] else 'none'
-        print('\nWAYBRIDGE  /  terminal proxy\nServer: %s\nSOCKS5 %s:%s  |  HTTP %s:%s' % (current,state['listen'],state['socks'],state['listen'],state['http']))
-        current_ping=state['nodes'][state['selected']].get('ping') if state['nodes'] else None
-        print('Current VPN latency: '+('untested' if current_ping is None else ('-1' if current_ping < 0 else str(current_ping)+' ms')))
-        print('\n1 Connect (proxy)   2 Connect (TUN)   3 Servers   4 Add link   5 Refresh   6 Settings   7 Subscriptions   8 Ping all   0 Exit')
+        print('\nWAYBRIDGE  /  terminal proxy')
+        if state['nodes']:
+            current=state['nodes'][state['selected']]
+            print('Selected: %s  |  Last check: %s' % (current['name'],latency_label(current.get('ping'))))
+        else:
+            print('No servers yet. Choose 4 to add a subscription or VLESS link.')
+        show_listeners(state)
+        print('\n1 Proxy           2 TUN        3 Servers')
+        print('4 Add link        5 Refresh    6 Settings')
+        print('7 Subscriptions   8 Ping all   0 Exit')
         try:
             choice=input('> ').strip()
             if choice=='0': return
@@ -618,7 +655,7 @@ def main():
     p.add_argument('command',nargs='?',choices=['menu','connect','tun','list','refresh','check','check-tun','ping','update-xray'])
     args=p.parse_args(); state=load()
     if args.command is None:
-        if state['start_connect'] or state['start_tun']:
+        if state['nodes'] and (state['start_connect'] or state['start_tun']):
             try:
                 if state['start_tun']: connect_tun(state)
                 else: run(state)

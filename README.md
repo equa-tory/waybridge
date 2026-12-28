@@ -13,15 +13,17 @@ cd ~/git/waybridge
 
 On Windows, install Python 3, open the Waybridge folder, and double-click `start.bat` (or run `start.bat` from a terminal). The launcher downloads Xray if necessary.
 
-Choose **1** to connect in proxy mode, **2** to connect in system-wide TUN mode, **3** to select a server, **4** to add a subscription or VLESS share link, **5** to refresh subscriptions, and **8** to check all servers. Settings (option 6) let you change one item at a time and choose proxy or TUN autoconnect when the app starts. Each subscription has its own category; choose a name when adding it. Servers within a category are sorted by their last check, with unavailable or untested entries last. Press Ctrl+C to disconnect and return to the menu. On a new installation, add your subscription using option 4. Subscriptions are stored separately from this repository.
+With no servers, Waybridge opens the menu. Choose **4** to add a subscription or VLESS share link and optionally name it. Choose **1** to connect now or **0** to exit. On the next normal launch, new profiles connect to the selected server in proxy mode. TUN startup is opt-in. Existing profiles keep their saved ports and startup and switching settings.
 
-The default listeners are `0.0.0.0:2080` (SOCKS5) and `0.0.0.0:2081` (HTTP); change the address or ports in option 6. **These proxies have no password and are reachable from the network.** Use a firewall or set the listen address to `127.0.0.1` if you do not want others to use them.
+Press Ctrl+C to disconnect and return to the menu. Choose **2** for system-wide TUN, **3** to select a server, **5** to refresh subscriptions, **6** for settings, **7** to manage subscriptions, or **8** to check all servers. The server list combines all subscriptions. Failed and untested servers appear first, with the fastest results closest to the prompt. The star marks the selected server. Sorting leaves server numbers unchanged.
+
+The default listeners are `0.0.0.0:10808` (SOCKS5) and `0.0.0.0:10809` (HTTP); change the address or ports in option 6. **These proxies have no password and are reachable from the network.** Use a firewall or set the listen address to `127.0.0.1` if you do not want others to use them.
 
 Example from this machine while connected:
 
 ```sh
-curl --proxy socks5h://127.0.0.1:2080 https://www.cloudflare.com/cdn-cgi/trace
-curl --proxy http://127.0.0.1:2081 https://www.cloudflare.com/cdn-cgi/trace
+curl --proxy socks5h://127.0.0.1:10808 https://www.cloudflare.com/cdn-cgi/trace
+curl --proxy http://127.0.0.1:10809 https://www.cloudflare.com/cdn-cgi/trace
 ```
 
 Run `./start.sh menu` to open the menu even when connect on startup is enabled, `./start.sh connect` to connect without the menu, `./start.sh list` to list servers, `./start.sh ping` to check and list all servers, `./start.sh refresh` to refresh subscriptions, and `./start.sh check` to ask Xray to validate the selected configuration.
@@ -32,13 +34,13 @@ Choose **2** in the main menu to route system TCP and UDP traffic through Xray. 
 
 As a direct command, use `sudo ./start.sh tun` on Linux or macOS, or `start.bat tun` from an administrator terminal on Windows. The program uses the invoking user's subscriptions when started with sudo. `./start.sh check-tun` validates the configuration without starting a tunnel. Ctrl+C stops the connection. Option 1 uses proxy mode. In Settings, enable either proxy or TUN on startup; enabling one disables the other. TUN startup still requires administrator privileges.
 
-TUN adds IPv4 and IPv6 routes while connected. More-specific local network routes remain direct. Existing LAN DNS servers may also be contacted directly; TUN does not change system DNS or provide a kill switch. During automatic failover, TUN pauses while alternatives are tested, then restarts; system connections can be interrupted. The included systemd service runs proxy mode as `equa`; starting TUN automatically requires a separately configured privileged service.
+TUN adds IPv4 and IPv6 routes while connected. More-specific local network routes remain direct. Existing LAN DNS servers may also be contacted directly; TUN does not change system DNS or provide a kill switch. Waybridge skips scans and automatic switching while TUN is active. Disconnect with Ctrl+C before checking servers with option 8. The included systemd service runs proxy mode as `equa`; starting TUN automatically requires a separately configured privileged service.
 
 ## Local network and systemd
 
 Traffic sent through Waybridge to private IPv4 addresses, loopback, link-local, carrier-grade NAT, IPv6 unique-local or IPv6 link-local addresses goes directly, as do `localhost` and `.local` names. For other hostnames, Xray may resolve the name to check whether the destination is local. LANs using other public address ranges need an additional routing rule. The proxy does not change traffic from programs that do not use it.
 
-The included `waybridge.service` is configured for user `equa`, `/home/equa/git/waybridge`, and `/home/equa/.local/share/waybridge`. To install and enable it on this machine:
+The included `waybridge.service` is configured for user `equa` in `/home/equa/git/waybridge`. It shares the application directory and settings with the launcher. To install and enable it on this machine:
 
 ```sh
 sudo cp ~/git/waybridge/waybridge.service /etc/systemd/system/
@@ -49,11 +51,13 @@ systemctl status waybridge.service
 
 The service connects at boot independently of the connect-on-startup menu setting. It waits for `network-online.target` and restarts after failures. To see logs use `journalctl -u waybridge.service -f`; to stop and disable it use `sudo systemctl disable --now waybridge.service`. Stop the service before starting a second instance on the same ports.
 
-## Latency and automatic switching
+## Latency checks
 
-A check measures the time to receive an HTTPS response from Cloudflare through the VPN, including connection and TLS setup. It is not ICMP ping or download throughput. `-1` means the request failed or timed out; it can also mean the test site itself is unreachable. The list shows the most recent results, which can become stale; use option 8 to refresh them. Checking all servers runs several short-lived Xray processes and may take a while.
+In proxy mode, Waybridge checks all saved servers every 10 minutes. It measures the current server through the running HTTP proxy and tests other servers with temporary Xray processes, up to six checks at once. The terminal shows the updated list after each scan. A scan updates latency results without interrupting the connection or changing the selection by default.
 
-While connected, Waybridge checks the current proxy every 60 seconds by default. If the check fails or reaches 500 ms, it checks all servers and switches to the fastest working alternative when it is faster than the current check. If none is better, it keeps the current server and retries at the next interval. Change the threshold, interval, or disable automatic switching in **Settings** (option 6). Restarting Xray to switch interrupts active connections, which applications must reconnect. Any server in any subscription may be selected. Monitoring works only while Waybridge is running.
+Latency measures time to an HTTPS response from Cloudflare, including connection and TLS setup. A failed check can also mean the test site is unreachable. The list shows the last results, which can become stale. Option **8** or `./start.sh ping` runs a manual scan.
+
+**Experimental auto-switch** is off for new profiles. In proxy mode, enabling it in Settings adds checks of the active proxy between scans (every 60 seconds by default). A failed or slow check (default threshold 500 ms) triggers an early scan. If the current server still fails or exceeds the threshold and a faster working server exists, Waybridge restarts Xray on that server. This interrupts active connections.
 
 ## Requirements and portability
 
@@ -61,4 +65,8 @@ Windows, macOS or Linux with Python 3 and internet access. Waybridge uses its ow
 
 The subscription currently supplies VLESS XHTTP/REALITY and WebSocket/TLS nodes. VLESS links using RAW/TCP, gRPC, XHTTP, WebSocket, and HTTP Upgrade can be imported; unknown link parameters are rejected instead of silently discarded, except provider-specific `x-durev-*` metadata. The provider's standalone `concurrency` parameter is not applied unless multiplexing is explicitly enabled; its intended meaning is not documented by Xray's share-link specification. Advanced settings and other proxy protocols are not supported.
 
-Subscription URLs and credentials are stored in `~/.local/share/waybridge/state.json` with owner-only permissions on Linux (or `$XDG_DATA_HOME/waybridge`; override with `WAYBRIDGE_HOME`). On Windows, the same relative path is under your user profile and access depends on its Windows folder permissions. They are separate from this project directory; keep that file private. Refresh needs access to all saved subscription URLs and preserves the existing list on failure. Xray runs in the foreground and stops with the app.
+## Portable data
+
+Waybridge saves subscriptions, credentials and settings in `state.json` beside `waybridge.py` on all platforms. Downloaded Xray files go in `bin/` there. Use a private, writable folder. Git ignores these files, but copying or sharing the folder can expose credentials. On Windows, access depends on folder permissions. On POSIX, the state file is owner-only.
+
+To keep data elsewhere, set `WAYBRIDGE_HOME` to a dedicated directory. This overrides both local and legacy locations. Otherwise, when local files are missing, Waybridge can still read the previous profile and Xray binary from `$XDG_DATA_HOME/waybridge` (default `~/.local/share/waybridge`). The next save writes the local profile and leaves the old file untouched. Deleting the local file can therefore bring back the old profile.

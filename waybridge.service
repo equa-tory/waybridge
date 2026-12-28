@@ -8,7 +8,6 @@ Type=simple
 User=equa
 WorkingDirectory=/home/equa/git/waybridge
 Environment=HOME=/home/equa
-Environment=WAYBRIDGE_HOME=/home/equa/.local/share/waybridge
 ExecStart=/home/equa/git/waybridge/start.sh connect
 Restart=on-failure
 RestartSec=10

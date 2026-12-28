@@ -1,5 +1,7 @@
 import base64
 import gzip
+import io
+import json
 import os
 import subprocess
 import socket
@@ -41,6 +43,77 @@ class LinkTests(unittest.TestCase):
     def test_ports_must_differ(self):
         s={'nodes':[{'link':BASE+'type=tcp'}],'selected':0,'listen':'127.0.0.1','socks':2080,'http':2080}
         with self.assertRaises(ValueError): w.config(s)
+
+class StartupTests(unittest.TestCase):
+    def setUp(self):
+        directory=tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.data=Path(directory.name)
+        for setting,value in [('DATA',self.data),('STATE',self.data/'state.json'),('LEGACY_DATA',None)]:
+            patcher=patch.object(w,setting,value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_first_launch_add_link_then_autoconnect_proxy(self):
+        with patch.object(sys,'argv',['waybridge.py']), patch.object(w,'run') as run, \
+                patch.object(w,'connect_tun') as tun, patch('builtins.input',side_effect=[
+                    '4',BASE+'type=tcp&security=tls#Example','Demo','0','0','0']):
+            w.main()
+            run.assert_not_called()
+            w.main()
+            run.assert_called_once_with(w.load())
+            state=run.call_args.args[0]
+            self.assertEqual([i['port'] for i in w.config(state)['inbounds']],[10808,10809])
+            self.assertFalse(state['auto_switch'])
+            sys.argv.append('menu')
+            w.main()
+            run.assert_called_once()
+            tun.assert_not_called()
+
+    def test_empty_profile_skips_tun_even_when_enabled(self):
+        w.save(dict(w.load(),start_tun=True,start_connect=False))
+        with patch.object(sys,'argv',['waybridge.py']), patch.object(w,'connect_tun') as tun, \
+                patch.object(w,'run') as run, patch('builtins.input',return_value='0'):
+            w.main()
+            tun.assert_not_called()
+            run.assert_not_called()
+
+    def test_legacy_settings_survive_first_local_save(self):
+        legacy=self.data/'old'
+        legacy.mkdir()
+        old={'socks':2080,'http':2081,'auto_switch':True,'start_connect':False}
+        (legacy/'state.json').write_text(json.dumps(old),encoding='utf-8')
+        with patch.object(w,'LEGACY_DATA',legacy):
+            state=w.load()
+            self.assertEqual({key:state[key] for key in old},old)
+            state['http']=8090
+            w.save(state)
+            self.assertEqual(w.load()['http'],8090)
+            self.assertEqual(json.loads((legacy/'state.json').read_text(encoding='utf-8')),old)
+
+    def test_portable_data_and_explicit_override_are_isolated(self):
+        app=self.data/'app'
+        app.mkdir()
+        script=app/'waybridge.py'
+        script.write_bytes(Path(w.__file__).read_bytes())
+        env=dict(os.environ,XDG_DATA_HOME=str(self.data))
+        env.pop('WAYBRIDGE_HOME',None)
+        legacy=self.data/'waybridge'
+        legacy.mkdir()
+        (legacy/'state.json').write_text('{"http": 8090}',encoding='utf-8')
+        for home,expected_http in [(app,8090),(self.data/'custom',10809)]:
+            if home!=app: env['WAYBRIDGE_HOME']=str(home)
+            subprocess.run([sys.executable,str(script),'menu'],cwd=self.data,env=env,
+                           input='6\n2\n9090\n0\n0\n',text=True,capture_output=True,check=True)
+            state=json.loads((home/'state.json').read_text(encoding='utf-8'))
+            self.assertEqual((state['socks'],state['http']),(9090,expected_http))
+
+    @unittest.skipUnless(os.name=='posix','POSIX file modes')
+    def test_save_protects_file_without_changing_directory_permissions(self):
+        self.data.chmod(0o755)
+        w.save(w.load())
+        self.assertEqual(self.data.stat().st_mode & 0o777,0o755)
+        self.assertEqual(w.STATE.stat().st_mode & 0o777,0o600)
 
 class SettingsTests(unittest.TestCase):
     def test_change_one_setting_and_toggle_startup(self):
@@ -112,7 +185,7 @@ class TunTests(unittest.TestCase):
         connect.assert_called_once_with(state)
 
     def test_tun_autostart_replaces_proxy_autostart(self):
-        state={'listen':'127.0.0.1','socks':2080,'http':2081,'ping_limit':500,'check_interval':60,'auto_switch':True,'start_connect':True,'start_tun':False}
+        state={'nodes':[{'link':BASE+'type=tcp'}],'listen':'127.0.0.1','socks':2080,'http':2081,'ping_limit':500,'check_interval':60,'auto_switch':True,'start_connect':True,'start_tun':False}
         with patch('builtins.input',side_effect=['8','0']), patch.object(w,'save'):
             w.settings_menu(state)
         self.assertTrue(state['start_tun'])
@@ -200,7 +273,7 @@ class WindowsCompatibilityTests(unittest.TestCase):
     def test_unicode_state_round_trip_and_legacy_console(self):
         with tempfile.TemporaryDirectory() as directory:
             data=Path(directory)
-            with patch.object(w,'DATA',data), patch.object(w,'STATE',data/'state.json'):
+            with patch.object(w,'DATA',data), patch.object(w,'STATE',data/'state.json'), patch.object(w,'LEGACY_DATA',None):
                 state=w.load()
                 state['nodes']=[{'name':'Франция 🇫🇷','link':BASE+'type=tcp','transport':'raw','security':'none'}]
                 w.save(state)
@@ -208,6 +281,63 @@ class WindowsCompatibilityTests(unittest.TestCase):
             env=dict(os.environ,WAYBRIDGE_HOME=directory,PYTHONIOENCODING='cp1252')
             result=subprocess.run([sys.executable,str(Path(w.__file__)),'list'],env=env,capture_output=True)
             self.assertEqual(result.returncode,0,result.stderr)
+
+class ScanTests(unittest.TestCase):
+    def setUp(self):
+        self.state={'selected':0,'listen':'127.0.0.1','socks':10808,'http':10809,
+                    'auto_switch':False,'check_interval':60,'ping_limit':500,
+                    'sources':['https://one.example','https://two.example'],
+                    'nodes':[{'name':name,'link':BASE+'type=tcp&security=tls',
+                              'source':source,'transport':'raw','security':'tls'}
+                             for name,source in [('Paris','https://one.example'),('Berlin','https://two.example')]]}
+
+    def test_periodic_scan_keeps_selected_proxy_even_on_failure(self):
+        process=Mock()
+        process.wait.side_effect=[subprocess.TimeoutExpired('xray',600),1]
+        with patch.object(w,'probe_http',return_value=-1) as active, \
+                patch.object(w,'probe_node',return_value=25) as other, patch.object(w,'save') as save:
+            self.assertEqual(w.monitor_proxy(self.state,'xray',process),1)
+        self.assertEqual([c.kwargs['timeout'] for c in process.wait.call_args_list],[600,600])
+        active.assert_called_once_with('127.0.0.1',10809)
+        other.assert_called_once_with(self.state['nodes'][1],'xray')
+        self.assertEqual([node['ping'] for node in self.state['nodes']],[-1,25])
+        self.assertEqual(self.state['selected'],0)
+        save.assert_called_once()
+
+    def test_experimental_switch_is_opt_in(self):
+        self.state['auto_switch']=True
+        process=Mock()
+        process.wait.side_effect=subprocess.TimeoutExpired('xray',60)
+        with patch.object(w,'probe_http',return_value=800), patch.object(w,'probe_node',return_value=25), patch.object(w,'save'):
+            self.assertIsNone(w.monitor_proxy(self.state,'xray',process))
+        self.assertEqual(self.state['selected'],1)
+        process.wait.assert_called_once_with(timeout=60)
+
+    def test_tun_never_scans_or_switches(self):
+        self.state['auto_switch']=True
+        with tempfile.TemporaryDirectory() as directory, patch.object(w,'DATA',Path(directory)), \
+                patch.object(w,'xray',return_value='xray'), patch.object(w,'require_tun_xray'), \
+                patch.object(w,'require_tun_privileges'), patch.object(w,'require_free_proxy_ports'), \
+                patch.object(w,'ensure_wintun'), patch.object(w.platform,'system',return_value='Linux'), \
+                patch.object(w.subprocess,'Popen') as launch, patch.object(w,'monitor_proxy') as monitor:
+            launch.return_value.wait.side_effect=KeyboardInterrupt
+            with self.assertRaises(KeyboardInterrupt): w.run(self.state,tun=True)
+            launch.return_value.wait.assert_called_once_with()
+            monitor.assert_not_called()
+            self.assertEqual(list(Path(directory).iterdir()),[])
+
+    def test_fastest_last_across_subscriptions_with_stable_numbers(self):
+        nodes=self.state['nodes']
+        nodes[0]['ping']=10
+        nodes[1]['ping']=200
+        nodes.extend([dict(nodes[0],name='Offline',ping=-1),dict(nodes[1],name='New',ping=None)])
+        with patch('sys.stdout',new_callable=io.StringIO) as output:
+            w.show(self.state)
+        rows=output.getvalue().splitlines()[-4:]
+        for row,name in zip(rows,['Offline','New','Berlin','Paris']):
+            self.assertIn(name,row)
+        self.assertTrue(rows[-1].startswith('*   1.'))
+        self.assertEqual(nodes[0]['name'],'Paris')
 
 class FailoverTests(unittest.TestCase):
     def test_selects_fastest_working_alternative(self):
