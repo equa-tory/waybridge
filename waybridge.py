@@ -274,6 +274,18 @@ def probe_http(host, port, scan, timeout=PROBE_TIMEOUT):
         conn.close()
 
 def write_config(cfg):
+    import copy
+    cfg = copy.deepcopy(cfg)
+    for outbound in cfg['outbounds']:
+        if outbound.get('protocol') == 'vless':
+            settings = outbound['settings']
+            if 'vnext' in settings:
+                server = settings['vnext'][0]
+                outbound['settings'] = {
+                    'address': server['address'],
+                    'port': server['port'],
+                    **server['users'][0]
+                }
     DATA.mkdir(parents=True,mode=0o700,exist_ok=True)
     fd,path=tempfile.mkstemp(dir=DATA,prefix='.xray-',suffix='.json')
     with os.fdopen(fd,'w') as f: json.dump(cfg,f)
