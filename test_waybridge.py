@@ -3,6 +3,7 @@ import gzip
 import io
 import json
 import os
+import re
 import subprocess
 import socket
 import sys
@@ -12,6 +13,7 @@ from pathlib import Path
 from unittest.mock import patch, MagicMock, Mock
 import unittest
 import waybridge as w
+import terminal_ui as ui
 
 BASE='vless://11111111-1111-4111-8111-111111111111@example.com:443?'
 
@@ -46,6 +48,9 @@ class LinkTests(unittest.TestCase):
 
 class StartupTests(unittest.TestCase):
     def setUp(self):
+        terminal=patch.object(sys.stdin,'isatty',return_value=False)
+        terminal.start()
+        self.addCleanup(terminal.stop)
         directory=tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.data=Path(directory.name)
@@ -190,7 +195,7 @@ class TunTests(unittest.TestCase):
             w.settings_menu(state)
         self.assertTrue(state['start_tun'])
         self.assertFalse(state['start_connect'])
-        with patch.object(w,'load',return_value=state), patch.object(w,'connect_tun') as connect, patch.object(w,'menu'), patch.object(sys,'argv',['waybridge.py']):
+        with patch.object(sys.stdin,'isatty',return_value=False), patch.object(w,'load',return_value=state), patch.object(w,'connect_tun') as connect, patch.object(w,'menu'), patch.object(sys,'argv',['waybridge.py']):
             w.main()
         connect.assert_called_once_with(state)
 
@@ -294,7 +299,7 @@ class ScanTests(unittest.TestCase):
     def test_periodic_scan_keeps_selected_proxy_even_on_failure(self):
         process=Mock()
         process.wait.side_effect=[subprocess.TimeoutExpired('xray',600),1]
-        with patch.object(w,'probe_http',return_value=-1) as active, \
+        with patch.object(w.time,'monotonic',return_value=100), patch.object(w,'probe_http',return_value=-1) as active, \
                 patch.object(w,'probe_node',return_value=25) as other, patch.object(w,'save') as save:
             self.assertEqual(w.monitor_proxy(self.state,'xray',process),1)
         self.assertEqual([c.kwargs['timeout'] for c in process.wait.call_args_list],[600,600])
@@ -308,7 +313,7 @@ class ScanTests(unittest.TestCase):
         self.state['auto_switch']=True
         process=Mock()
         process.wait.side_effect=subprocess.TimeoutExpired('xray',60)
-        with patch.object(w,'probe_http',return_value=800), patch.object(w,'probe_node',return_value=25), patch.object(w,'save'):
+        with patch.object(w.time,'monotonic',return_value=100), patch.object(w,'probe_http',return_value=800), patch.object(w,'probe_node',return_value=25), patch.object(w,'save'):
             self.assertIsNone(w.monitor_proxy(self.state,'xray',process))
         self.assertEqual(self.state['selected'],1)
         process.wait.assert_called_once_with(timeout=60)
@@ -338,6 +343,97 @@ class ScanTests(unittest.TestCase):
             self.assertIn(name,row)
         self.assertTrue(rows[-1].startswith('*   1.'))
         self.assertEqual(nodes[0]['name'],'Paris')
+
+class DashboardTests(unittest.TestCase):
+    def setUp(self):
+        self.state={'selected':0,'listen':'127.0.0.1','socks':10808,'http':10809,
+                    'sources':[],'auto_switch':False,'check_interval':60,'ping_limit':500,
+                    'nodes':[dict(name=name,link=BASE+'type=tcp&security=tls#'+name,ping=ping)
+                             for name,ping in [('Paris',100),('Berlin',50),('Oslo',80)]]}
+        self.view=w.Dashboard(self.state)
+        self.addCleanup(self.view.disconnect)
+
+    def screen(self,width=79,height=21):
+        return re.sub(r'\x1b\[[0-9;]*m','','\n'.join(ui.frame(self.view,width,height)))
+
+    def test_enter_switches_then_disconnects_only_the_active_row(self):
+        view=self.view
+        self.assertNotIn('●',self.screen())
+        with tempfile.TemporaryDirectory() as directory, patch.object(w,'DATA',Path(directory)), \
+                patch.object(w,'xray',return_value='xray'), patch.object(w,'require_free_proxy_ports'), \
+                patch.object(w,'wait_for_listener'), patch.object(w.subprocess,'Popen') as launch, \
+                patch.object(w,'save'), patch.object(w,'stop_process') as stop:
+            view.toggle()
+            view.move('end',10)
+            self.assertIn('Paris ●',self.screen())
+            self.assertIn('› Berlin',self.screen())
+            view.toggle()
+            self.assertIn('› Berlin ●',self.screen())
+            self.assertEqual(self.state['selected'],1)
+            view.toggle()
+            self.assertNotIn('●',self.screen())
+            self.assertEqual(launch.call_count,2)
+            self.assertEqual(stop.call_count,2)
+            self.assertFalse(list(Path(directory).iterdir()))
+
+    def test_scan_moves_fastest_to_end_without_moving_focus_or_connection(self):
+        view=self.view
+        view.process=Mock()
+        view.process.poll.return_value=None
+        view.monitor=w.ProxyMonitor(self.state,'xray')
+        view.move('down',10)
+        self.assertEqual(view.cursor,2)
+        view.monitor.full=0
+        with patch.object(w,'probe_http',return_value=30), patch.object(w,'probe_node',side_effect=lambda n,b: {'Berlin':-1,'Oslo':250}[n['name']]), patch.object(w,'save'):
+            view.tick()
+            w.concurrent.futures.wait(view.scan.jobs,timeout=2)
+            view.tick()
+        self.assertEqual(view.order,[1,2,0])
+        self.assertEqual(view.active,0)
+        self.assertEqual(view.cursor,2)
+        self.assertIn('› Oslo',self.screen())
+        self.assertIn('Paris ●',self.screen())
+        self.assertIsNone(view.scan)
+
+    def test_narrow_terminal_scrolls_and_sanitizes_subscription_names(self):
+        nodes=self.state['nodes']
+        nodes.extend(dict(name='Server '+str(i),ping=i+1) for i in range(50))
+        nodes[-50]['name']='\x1b[2J東京'*20
+        self.view.reorder()
+        self.view.move('end',5)
+        text=self.screen(43,15)
+        self.assertIn('› [2J東京',text)
+        self.assertNotIn('\x1b',text)
+        self.assertNotIn('Server 49',text)
+        self.assertLessEqual(max(map(ui.cells,text.splitlines())),43)
+        self.assertEqual(len(text.splitlines()),15)
+
+    def test_refresh_preserves_active_subscription_and_cursor_independently(self):
+        state=self.state
+        one,two='https://one.example','https://two.example'
+        paris,berlin=state['nodes'][:2]
+        paris['source']=two
+        berlin['source']=one
+        state['sources']=[one,two]
+        self.view.process=Mock()
+        self.view.cursor=1
+        def download(source):
+            links=[berlin,paris] if source==one else [paris]
+            return '\n'.join(n['link'] for n in links).encode()
+        with patch.object(w,'download',side_effect=download), patch.object(w,'save'):
+            self.view.prompt('u')
+        self.assertEqual(self.view.active,2)
+        self.assertEqual(self.view.cursor,0)
+        self.assertEqual(state['nodes'][self.view.active]['source'],two)
+
+    def test_tun_screen_accepts_enter_without_starting_a_scan(self):
+        process=Mock()
+        process.poll.return_value=None
+        view=w.Dashboard(self.state,tunnel=process)
+        with patch.object(ui,'screen',return_value=w.ExitStack()), patch.object(ui,'paint'), \
+                patch.object(ui,'read_key',side_effect=['r','enter']), patch.object(w,'Scan') as scan:
+            view.run(ui)
+            scan.assert_not_called()
 
 class FailoverTests(unittest.TestCase):
     def test_selects_fastest_working_alternative(self):

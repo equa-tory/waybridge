@@ -165,11 +165,17 @@ def refresh(state):
             except Exception as e:
                 print('Skipped entry:', str(e), file=sys.stderr)
     if not nodes: raise ValueError('No supported VLESS entries found; previous list kept')
-    old = state['nodes'][state['selected']]['link'] if state['nodes'] and state['selected'] < len(state['nodes']) else None
-    state['nodes']=nodes
-    state['selected']=next((i for i,n in enumerate(nodes) if n['link']==old),0)
-    save(state)
+    old = state['nodes'][state['selected']] if state['nodes'] and state['selected'] < len(state['nodes']) else None
+    selected=find_node(nodes,old,0)
+    save(dict(state,nodes=nodes,selected=selected))
+    state.update(nodes=nodes,selected=selected)
     print('Loaded',len(nodes),'servers.')
+
+def find_node(nodes,old,default):
+    if not old: return default
+    matches=[i for i,n in enumerate(nodes) if n['link']==old['link']]
+    return next((i for i in matches if nodes[i].get('source')==old.get('source')),
+                matches[0] if matches else default)
 
 def xray(update=False):
     if not update and os.environ.get('XRAY_BIN'): return os.environ['XRAY_BIN']
@@ -384,53 +390,66 @@ def stop_process(process):
         except subprocess.TimeoutExpired:
             process.kill(); process.wait()
 
+def wait_for_listener(process,host,port):
+    deadline=time.monotonic()+3
+    while time.monotonic()<deadline:
+        if process.poll() is not None: raise ValueError('Xray exited during startup. Check the server and ports.')
+        try:
+            with socket.create_connection((host,port),timeout=.2): return
+        except OSError: time.sleep(.05)
+    raise ValueError('Xray did not open the HTTP listener')
+
 def probe_node(node, binary):
     # Xray binds a loopback-only temporary HTTP listener for each test.
     with socket.socket() as sock:
         sock.bind(('127.0.0.1',0)); port=sock.getsockname()[1]
     cfg={'log':{'loglevel':'none'}, 'inbounds':[{'listen':'127.0.0.1','port':port,'protocol':'http'}], 'outbounds':[parse(node['link'])]}
-    path=write_config(cfg); process=None
-    try:
-        selected_binary=compatible_xray(binary,cfg,path)
-        process=subprocess.Popen([selected_binary,'run','-c',path],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
-        deadline=time.monotonic()+3
-        while time.monotonic()<deadline:
-            if process.poll() is not None: return -1
-            try:
-                with socket.create_connection(('127.0.0.1',port),timeout=.2): break
-            except OSError: time.sleep(.05)
-        else: return -1
+    with ExitStack() as cleanup:
+        process=launch_xray(cfg,binary,cleanup,quiet=True)
+        wait_for_listener(process,'127.0.0.1',port)
         return probe_http('127.0.0.1',port)
-    except (OSError, ValueError): return -1
-    finally:
-        if process: stop_process(process)
-        os.unlink(path)
 
-def ping_all(state, binary=None, connected=False):
-    if not state['nodes']: raise ValueError('No servers to check')
-    binary=binary or xray()
-    print('Checking %d servers through the VPN (this may take a while)...' % len(state['nodes']),flush=True)
-    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
-        futures={}
+class Scan:
+    """Collect results off the UI thread, then publish the whole ranking at once."""
+    def __init__(self,state,binary,listener=None,active_only=False):
+        self.pool=concurrent.futures.ThreadPoolExecutor(max_workers=6)
+        self.jobs={}
+        self.active_only=active_only
         for i,node in enumerate(state['nodes']):
-            if connected and i == state['selected']:
-                future=pool.submit(probe_http,listener_host(state),int(state['http']))
+            if listener and i==state['selected']:
+                future=self.pool.submit(probe_http,listener_host(listener),int(listener['http']))
+            elif active_only:
+                continue
             else:
-                future=pool.submit(probe_node,node,binary)
-            futures[future]=i
-        done=0
-        try:
-            for future in concurrent.futures.as_completed(futures):
-                i=futures[future]
-                try: state['nodes'][i]['ping']=future.result()
-                except Exception: state['nodes'][i]['ping']=-1
-                done+=1
-                print('\rChecked %d/%d' % (done,len(futures)),end='',flush=True)
-        except KeyboardInterrupt:
-            for future in futures: future.cancel()
-            raise
-    print()
-    save(state)
+                future=self.pool.submit(probe_node,node,binary)
+            self.jobs[future]=i
+
+    def progress(self):
+        return sum(f.done() for f in self.jobs),len(self.jobs)
+
+    def finish(self,state):
+        for future,i in self.jobs.items():
+            try: ping=future.result()
+            except Exception: ping=-1
+            state['nodes'][i]['ping']=ping
+        if not self.active_only:
+            state['last_scan']=time.time()
+            save(state)
+
+    def close(self):
+        for job in self.jobs: job.cancel()
+        self.pool.shutdown(wait=False)
+
+def ping_all(state):
+    if not state['nodes']: raise ValueError('No servers to check')
+    scan=Scan(state,xray())
+    try:
+        for done,_ in enumerate(concurrent.futures.as_completed(scan.jobs),1):
+            print('\rChecked %d/%d' % (done,len(scan.jobs)),end='',flush=True)
+        print()
+        scan.finish(state)
+    finally:
+        scan.close()
 
 def best_alternative(state, current_ping):
     candidates=[(n.get('ping',-1),i) for i,n in enumerate(state['nodes']) if i != state['selected'] and n.get('ping',-1)>0]
@@ -443,37 +462,72 @@ def listener_host(state):
     host=state['listen']
     return {'0.0.0.0':'127.0.0.1','::':'::1','[::]':'::1'}.get(host,host)
 
+class ProxyMonitor:
+    """Use the same check schedule for interactive and headless connections."""
+    def __init__(self,state,binary):
+        self.state=state
+        self.binary=binary
+        self.listener={key:state[key] for key in ('listen','socks','http')}
+        self.reset()
+
+    def reset(self):
+        now=time.monotonic()
+        self.full=now+SCAN_INTERVAL
+        self.check=now+self.state['check_interval']
+
+    def delay(self):
+        deadline=min(self.check,self.full) if self.state['auto_switch'] else self.full
+        return max(0,deadline-time.monotonic())
+
+    def start(self,manual=False):
+        early=not manual and self.state['auto_switch'] and self.check<self.full and time.monotonic()<self.full
+        return Scan(self.state,self.binary,self.listener,active_only=early)
+
+    def finish(self,scan):
+        state=self.state
+        try: scan.finish(state)
+        finally:
+            if scan.active_only: self.check=time.monotonic()+state['check_interval']
+            else: self.reset()
+        ping=state['nodes'][state['selected']]['ping']
+        if state['auto_switch'] and (ping<0 or ping>=state['ping_limit']):
+            if scan.active_only: self.full=time.monotonic()
+            else: return best_alternative(state,ping)
+
 def monitor_proxy(state, binary, process):
-    # Only experimental switching needs extra checks between full scans.
-    switching=state['auto_switch']
-    remaining=SCAN_INTERVAL
+    monitor=ProxyMonitor(state,binary)
     while True:
-        wait=min(remaining,state['check_interval']) if switching else remaining
-        started=time.monotonic()
-        try: return process.wait(timeout=wait)
-        except subprocess.TimeoutExpired: pass
-        if wait < remaining:
-            ping=probe_http(listener_host(state),int(state['http']))
-            remaining-=time.monotonic()-started
-            if remaining > 0 and 0 <= ping < state['ping_limit']: continue
-        remaining=SCAN_INTERVAL
+        timeout=monitor.delay()
+        if timeout>0:
+            try: return process.wait(timeout=timeout)
+            except subprocess.TimeoutExpired: pass
+        scan=monitor.start()
         try:
-            ping_all(state,binary,connected=True)
+            candidate=monitor.finish(scan)
         except Exception as e:
             print('Could not check servers: %s' % e,flush=True)
             continue
+        finally:
+            scan.close()
+        if scan.active_only: continue
         if sys.stdout.isatty(): show(state)
         current=state['nodes'][state['selected']]
-        ping=current['ping']
-        print('Proxy: %s  %s' % (current['name'],latency_label(ping)),flush=True)
-        if switching and (ping < 0 or ping >= state['ping_limit']):
-            candidate=best_alternative(state,ping)
-            if candidate is not None:
-                state['selected']=candidate
-                save(state)
-                return None
+        print('Proxy: %s  %s' % (current['name'],latency_label(current['ping'])),flush=True)
+        if candidate is not None:
+            state['selected']=candidate
+            save(state)
+            return None
 
-def run(state, test=False, tun=False):
+def launch_xray(cfg,binary,cleanup,quiet=False):
+    path=write_config(cfg)
+    cleanup.callback(os.unlink,path)
+    selected_binary=compatible_xray(binary,cfg,path,announce=not quiet)
+    output=subprocess.DEVNULL if quiet else None
+    process=subprocess.Popen([selected_binary,'run','-c',path],stdout=output,stderr=output)
+    cleanup.callback(stop_process,process)
+    return process
+
+def run(state, test=False, tun=False, interactive=False):
     cfg=config(state,tun=tun); binary=xray()
     if tun:
         require_tun_xray(binary)
@@ -495,11 +549,11 @@ def run(state, test=False, tun=False):
                 mac_routes=MacScopedRoutes()
                 cleanup.callback(mac_routes.close)
                 mac_routes.prepare(cfg)
-            path=write_config(cfg)
-            cleanup.callback(os.unlink,path)
-            selected_binary=compatible_xray(binary,cfg,path,announce=True)
-            process=subprocess.Popen([selected_binary,'run','-c',path])
-            cleanup.callback(stop_process,process)
+            process=launch_xray(cfg,binary,cleanup,quiet=interactive)
+            if interactive:
+                import terminal_ui
+                wait_for_listener(process,listener_host(state),int(state['http']))
+                return Dashboard(state,tunnel=process).run(terminal_ui)
             if sys.stdout.isatty(): show(state)
             print('Connecting: '+state['nodes'][state['selected']]['name'],flush=True)
             if tun: print('Starting system-wide TUN; local network routes remain direct.',flush=True)
@@ -531,18 +585,22 @@ def latency_label(ping):
 def show_listeners(state):
     print('%s  |  SOCKS5 %s  HTTP %s' % (state['listen'],state['socks'],state['http']))
 
-def show(state):
+def server_order(state):
     # Sort the view only. Menu numbers always refer to the saved list.
-    def order(pair):
-        ping=pair[1].get('ping')
+    def order(i):
+        ping=state['nodes'][i].get('ping')
         return -ping if ping is not None and ping >= 0 else float('-inf')
 
+    return sorted(range(len(state['nodes'])),key=order)
+
+def show(state):
     if not state['nodes']:
         print('No servers yet. Choose 4 in the menu to add a link.')
         return
     print('\nServers  (* selected, fastest last)')
     width=shutil.get_terminal_size().columns if sys.stdout.isatty() else None
-    for i,node in sorted(enumerate(state['nodes']),key=order):
+    for i in server_order(state):
+        node=state['nodes'][i]
         marker='*' if i==state['selected'] else ' '
         row='%s %3d. %8s  %s  %s' % (
             marker,i+1,latency_label(node.get('ping')),node['name'],category(state,node)[1])
@@ -586,7 +644,7 @@ def settings_menu(state):
             state[key]=value; save(state)
         except ValueError as e: print('Error:',e,file=sys.stderr)
 
-def connect_tun(state):
+def connect_tun(state,interactive=False):
     if os.name == 'posix' and os.geteuid() != 0:
         print('TUN needs administrator privileges; sudo may ask for your password.',flush=True)
         args=['sudo','--','env']
@@ -594,11 +652,36 @@ def connect_tun(state):
         elif 'XDG_DATA_HOME' in os.environ: args.append('XDG_DATA_HOME='+os.environ['XDG_DATA_HOME'])
         if os.environ.get('XRAY_BIN'): args.append('XRAY_BIN='+os.environ['XRAY_BIN'])
         args.extend([sys.executable,os.path.abspath(__file__),'tun'])
+        if interactive: args.append('--interactive')
         result=subprocess.run(args)
         state.clear(); state.update(load())
         if result.returncode not in (0,-2,130): raise ValueError('TUN process exited with status '+str(result.returncode))
     else:
-        run(state,tun=True)
+        run(state,tun=True,interactive=interactive)
+
+def add_source(state):
+    url=input('Subscription URL or VLESS link: ').strip()
+    if not url: return
+    if not (url.startswith('https://') or url.startswith('http://') or url.startswith('vless://')): raise ValueError('Expected an HTTP(S) subscription or VLESS link')
+    label=input('Category name (Enter for automatic): ').strip()
+    candidate=dict(state); candidate['sources']=state['sources']+[url]
+    candidate['source_names']=dict(state.get('source_names',{}))
+    if label: candidate['source_names'][url]=label
+    refresh(candidate); state.clear(); state.update(candidate)
+
+def remove_source(state):
+    for i,s in enumerate(state['sources']): print('%d. %s' % (i+1,'VLESS link' if s.startswith('vless://') else urllib.parse.urlsplit(s).hostname))
+    n=input('Remove subscription number (Enter to cancel): ').strip()
+    if n:
+        i=int(n)-1
+        if not 0<=i<len(state['sources']): raise ValueError('Invalid subscription number')
+        candidate=dict(state); candidate['sources']=state['sources'][:i]+state['sources'][i+1:]
+        if candidate['sources']: refresh(candidate)
+        else:
+            candidate.update(nodes=[],selected=0)
+            candidate.pop('last_scan',None)
+            save(candidate)
+        state.clear(); state.update(candidate)
 
 def menu(state):
     while True:
@@ -625,37 +708,196 @@ def menu(state):
                         i=int(n)-1
                         if not 0<=i<len(state['nodes']): raise ValueError('Invalid server number')
                         state['selected']=i; save(state)
-            elif choice=='4':
-                url=input('Subscription URL or VLESS link: ').strip()
-                if not (url.startswith('https://') or url.startswith('http://') or url.startswith('vless://')): raise ValueError('Expected an HTTP(S) subscription or VLESS link')
-                label=input('Category name (Enter for automatic): ').strip()
-                candidate=dict(state); candidate['sources']=state['sources']+[url]
-                candidate['source_names']=dict(state.get('source_names',{}))
-                if label: candidate['source_names'][url]=label
-                refresh(candidate); state.clear(); state.update(candidate)
+            elif choice=='4': add_source(state)
             elif choice=='5': refresh(state)
             elif choice=='6': settings_menu(state)
             elif choice=='8': ping_all(state); show(state)
-            elif choice=='7':
-                for i,s in enumerate(state['sources']): print('%d. %s' % (i+1,'VLESS link' if s.startswith('vless://') else urllib.parse.urlsplit(s).hostname))
-                n=input('Remove subscription number (Enter to cancel): ').strip()
-                if n:
-                    i=int(n)-1
-                    if not 0<=i<len(state['sources']): raise ValueError('Invalid subscription number')
-                    candidate=dict(state); candidate['sources']=state['sources'][:i]+state['sources'][i+1:]
-                    if candidate['sources']: refresh(candidate)
-                    else: candidate.update(nodes=[],selected=0); save(candidate)
-                    state.clear(); state.update(candidate)
+            elif choice=='7': remove_source(state)
         except KeyboardInterrupt: print('\nStopped.')
         except EOFError: print(); return
         except Exception as e: print('Error:',e,file=sys.stderr)
 
+class Dashboard:
+    def __init__(self,state,tunnel=None):
+        self.state=state
+        self.process=tunnel
+        self.tun=tunnel is not None
+        self.cleanup=ExitStack()
+        self.monitor=None
+        self.scan=None
+        self.pending=[]
+        self.notice=''
+        self.cursor=state['selected']
+        self.reorder()
+
+    @property
+    def active(self):
+        return self.state['selected'] if self.process is not None else None
+
+    def reorder(self):
+        self.order=server_order(self.state)
+        self.groups=[category(self.state,node)[1] for node in self.state['nodes']]
+
+    def cancel_scan(self):
+        if self.scan:
+            self.scan.close()
+            # Running probes can finish after cancellation. Keep them out of TUN.
+            self.pending=[f for f in self.pending+list(self.scan.jobs) if not f.done()]
+            self.scan=None
+
+    def disconnect(self):
+        self.cancel_scan()
+        self.process=None
+        self.monitor=None
+        self.cleanup.close()
+
+    def connect(self,index):
+        state=self.state
+        cfg=config(dict(state,selected=index))
+        binary=xray()
+        self.disconnect()
+        with ExitStack() as cleanup:
+            require_free_proxy_ports(state)
+            process=launch_xray(cfg,binary,cleanup,quiet=True)
+            wait_for_listener(process,listener_host(state),int(state['http']))
+            if index!=state['selected']:
+                save(dict(state,selected=index))
+                state['selected']=index
+            self.monitor=ProxyMonitor(state,binary)
+            self.process=process
+            self.cleanup=cleanup.pop_all()
+        if not any(node.get('ping') is not None for node in state['nodes']):
+            self.scan=self.monitor.start(manual=True)
+
+    def toggle(self):
+        if not self.order: return
+        if self.active==self.cursor: self.disconnect()
+        else: self.connect(self.cursor)
+
+    def tick(self):
+        if self.process is not None and self.process.poll() is not None:
+            code=self.process.returncode
+            self.disconnect()
+            raise ValueError('Xray exited with status %s' % code)
+        if self.scan:
+            done,total=self.scan.progress()
+            if done!=total: return
+            scan=self.scan
+            self.scan=None
+            candidate=None
+            try:
+                if self.monitor: candidate=self.monitor.finish(scan)
+                else: scan.finish(self.state)
+            finally:
+                scan.close()
+                self.reorder()
+            if candidate is not None:
+                self.connect(candidate)
+                self.notice='Switched automatically (experimental)'
+        if self.monitor and self.monitor.delay()<=0:
+            self.scan=self.monitor.start()
+
+    def move(self,key,page):
+        if not self.order: return
+        index=self.order.index(self.cursor)
+        if key=='home': index=0
+        elif key=='end': index=len(self.order)-1
+        elif key=='pgup': index=max(0,index-page)
+        elif key=='pgdn': index=min(len(self.order)-1,index+page)
+        else: index=(index+(1 if key=='down' else -1))%len(self.order)
+        self.cursor=self.order[index]
+
+    def prompt(self,key):
+        state=self.state
+        if key=='t':
+            if not self.order: return
+            if self.active is not None or self.scan or any(not f.done() for f in self.pending):
+                self.notice='Disconnect and finish scanning before TUN'
+                return
+            state['selected']=self.cursor
+            save(state)
+            connect_tun(state,interactive=True)
+            self.cursor=state['selected']
+            self.reorder()
+        elif key=='s':
+            settings_menu(state)
+            if self.monitor and any(state[k]!=v for k,v in self.monitor.listener.items()):
+                self.notice='New listener settings apply on reconnect'
+        else:
+            old=state['nodes'][self.active]['link'] if self.active is not None else None
+            focused=state['nodes'][self.cursor] if self.order else None
+            self.cancel_scan()
+            {'a':add_source,'b':remove_source,'u':refresh}[key](state)
+            self.cursor=find_node(state['nodes'],focused,state['selected'])
+            self.reorder()
+            if old and (not self.order or state['nodes'][self.active]['link']!=old):
+                self.disconnect()
+                self.notice='Active server removed'
+
+    def interact(self,ui):
+        with ui.screen():
+            previous=None
+            while True:
+                self.tick()
+                width,height=ui.geometry()
+                lines=ui.frame(self,width,height)
+                if lines!=previous:
+                    ui.paint(lines)
+                    previous=lines
+                key=ui.read_key()
+                if not key: continue
+                self.notice=''
+                if key=='q': return 'q'
+                if key in ('up','down','home','end','pgup','pgdn'):
+                    self.move(key,max(1,height-10))
+                elif self.tun:
+                    if key=='enter' and self.cursor==self.active: return 'q'
+                    self.notice='Select the active server to disconnect'
+                elif key=='enter':
+                    if self.order and self.cursor!=self.active:
+                        ui.write('\033[H\033[2KConnecting…')
+                    self.toggle()
+                elif key=='r' and self.order:
+                    if self.scan and not self.scan.active_only: continue
+                    self.cancel_scan()
+                    self.scan=self.monitor.start(manual=True) if self.monitor else Scan(self.state,xray())
+                elif key in ('a','b','u','s','t'): return key
+
+    def run(self,ui,autostart=False):
+        try:
+            while True:
+                try:
+                    if autostart:
+                        autostart=False
+                        if self.state['start_tun']: self.prompt('t')
+                        else:
+                            print('Starting proxy…',flush=True)
+                            self.connect(self.cursor)
+                    key=self.interact(ui)
+                    if key=='q': return
+                    self.prompt(key)
+                except KeyboardInterrupt:
+                    if self.tun or self.active is None: return
+                    self.disconnect()
+                except EOFError: return
+                except (ValueError,OSError,subprocess.SubprocessError) as e:
+                    if self.tun: raise
+                    self.notice=str(e)
+        finally:
+            self.disconnect()
+
 def main():
     p=argparse.ArgumentParser(description='Waybridge terminal proxy manager')
     p.add_argument('command',nargs='?',choices=['menu','connect','tun','list','refresh','check','check-tun','ping','update-xray'])
+    p.add_argument('--interactive',action='store_true',help=argparse.SUPPRESS)
     args=p.parse_args(); state=load()
     if args.command is None:
-        if state['nodes'] and (state['start_connect'] or state['start_tun']):
+        autostart=bool(state['nodes']) and (state['start_connect'] or state['start_tun'])
+        if sys.stdin.isatty() and sys.stdout.isatty():
+            import terminal_ui
+            with terminal_ui.console() as supported:
+                if supported: return Dashboard(state).run(terminal_ui,autostart)
+        if autostart:
             try:
                 if state['start_tun']: connect_tun(state)
                 else: run(state)
@@ -664,7 +906,7 @@ def main():
         menu(state)
     elif args.command=='menu': menu(state)
     elif args.command=='connect': run(state)
-    elif args.command=='tun': run(state,tun=True)
+    elif args.command=='tun': run(state,tun=True,interactive=args.interactive)
     elif args.command=='list': show(state)
     elif args.command=='refresh': refresh(state)
     elif args.command=='check': run(state,True)
@@ -675,7 +917,7 @@ def main():
 if __name__=='__main__':
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, 'reconfigure'): stream.reconfigure(errors='backslashreplace')
-    def terminate(_signal, _frame): raise KeyboardInterrupt
+    def terminate(_signal, _frame): raise SystemExit
     signal.signal(signal.SIGTERM, terminate)
     try: main()
     except KeyboardInterrupt: print('\nStopped.')

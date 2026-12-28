@@ -13,11 +13,25 @@ cd ~/git/waybridge
 
 On Windows, install Python 3, open the Waybridge folder, and double-click `start.bat` (or run `start.bat` from a terminal). The launcher downloads Xray if necessary.
 
-With no servers, Waybridge opens the menu. Choose **4** to add a subscription or VLESS share link and optionally name it. Choose **1** to connect now or **0** to exit. On the next normal launch, new profiles connect to the selected server in proxy mode. TUN startup is opt-in. Existing profiles keep their saved ports and startup and switching settings.
+The interactive dashboard opens on a normal launch. Keep `terminal_ui.py` next to `waybridge.py`. With no servers, press **A** to add a subscription or VLESS share link and optionally name it. Press **Enter** to connect now or **Q** to exit. New profiles automatically connect to the selected server in proxy mode on subsequent launches. Existing profiles keep their saved settings.
 
-Press Ctrl+C to disconnect and return to the menu. Choose **2** for system-wide TUN, **3** to select a server, **5** to refresh subscriptions, **6** for settings, **7** to manage subscriptions, or **8** to check all servers. The server list combines all subscriptions. Failed and untested servers appear first, with the fastest results closest to the prompt. The star marks the selected server. Sorting leaves server numbers unchanged.
+## Dashboard
 
-The default listeners are `0.0.0.0:10808` (SOCKS5) and `0.0.0.0:10809` (HTTP); change the address or ports in option 6. **These proxies have no password and are reachable from the network.** Use a firewall or set the listen address to `127.0.0.1` if you do not want others to use them.
+The list combines all subscriptions. Failed and untested servers come first. Working servers run from slowest to fastest, so **End** jumps to the fastest result. The highlighted row follows the cursor. A green **●** immediately after a name marks the running connection. The dot indicates that Xray started locally. Latency checks report whether the upstream worked.
+
+| Key | Action |
+| --- | --- |
+| ↑ / ↓, Home / End, PgUp / PgDn | Move without changing the connection. |
+| Enter | Connect to the highlighted server, switch to it, or disconnect if it is already active. |
+| R | Rescan in the background. The cursor stays on the same server when results reorder. |
+| A / U / B | Add a link, update subscriptions, or manage subscriptions. |
+| S | Open settings. Listener changes take effect on reconnect. |
+| T | Start TUN on the highlighted server while disconnected. Press Enter on the active row to stop. |
+| Q | Stop the proxy and exit. In TUN, return to the dashboard. |
+
+Run `./start.sh menu` or `start.bat menu` for the numbered menu without autoconnect. It is also the fallback for redirected input or output and unsupported terminals.
+
+The default listeners are `0.0.0.0:10808` (SOCKS5) and `0.0.0.0:10809` (HTTP); change the address or ports under **S** (Settings). **These proxies have no password and are reachable from the network.** Use a firewall or set the listen address to `127.0.0.1` if you do not want others to use them.
 
 Example from this machine while connected:
 
@@ -26,15 +40,15 @@ curl --proxy socks5h://127.0.0.1:10808 https://www.cloudflare.com/cdn-cgi/trace
 curl --proxy http://127.0.0.1:10809 https://www.cloudflare.com/cdn-cgi/trace
 ```
 
-Run `./start.sh menu` to open the menu even when connect on startup is enabled, `./start.sh connect` to connect without the menu, `./start.sh list` to list servers, `./start.sh ping` to check and list all servers, `./start.sh refresh` to refresh subscriptions, and `./start.sh check` to ask Xray to validate the selected configuration.
+Run `./start.sh connect` to connect without the menu, `./start.sh list` to list servers, `./start.sh ping` to check and list all servers, `./start.sh refresh` to refresh subscriptions, and `./start.sh check` to ask Xray to validate the selected configuration.
 
 ## System-wide TUN
 
-Choose **2** in the main menu to route system TCP and UDP traffic through Xray. On Linux and macOS, Waybridge asks for your administrator password using `sudo`; on Windows, start `start.bat` as administrator before choosing 2. Windows downloads the official Wintun driver on first use and verifies its SHA-256 digest. TUN requires Xray 26.11.9 or newer; use `./start.sh update-xray` (or `start.bat update-xray`) if needed.
+Press **T** in the dashboard or choose **2** in the numbered menu to route system TCP and UDP traffic through Xray. On Linux and macOS, Waybridge asks for your administrator password using `sudo`; on Windows, start `start.bat` as administrator before starting TUN. Windows downloads the official Wintun driver on first use and verifies its SHA-256 digest. TUN requires Xray 26.11.9 or newer; use `./start.sh update-xray` (or `start.bat update-xray`) if needed.
 
-As a direct command, use `sudo ./start.sh tun` on Linux or macOS, or `start.bat tun` from an administrator terminal on Windows. The program uses the invoking user's subscriptions when started with sudo. `./start.sh check-tun` validates the configuration without starting a tunnel. Ctrl+C stops the connection. Option 1 uses proxy mode. In Settings, enable either proxy or TUN on startup; enabling one disables the other. TUN startup still requires administrator privileges.
+As a direct command, use `sudo ./start.sh tun` on Linux or macOS, or `start.bat tun` from an administrator terminal on Windows. The program uses the invoking user's subscriptions when started with sudo. `./start.sh check-tun` validates the configuration without starting a tunnel. Ctrl+C stops the direct command. In Settings, enable either proxy or TUN on startup; enabling one disables the other. TUN startup still requires administrator privileges.
 
-TUN adds IPv4 and IPv6 routes while connected. More-specific local network routes remain direct. Existing LAN DNS servers may also be contacted directly; TUN does not change system DNS or provide a kill switch. Waybridge skips scans and automatic switching while TUN is active. Disconnect with Ctrl+C before checking servers with option 8. The included systemd service runs proxy mode as `equa`; starting TUN automatically requires a separately configured privileged service.
+TUN adds IPv4 and IPv6 routes while connected. More-specific local network routes remain direct. Existing LAN DNS servers may also be contacted directly; TUN does not change system DNS or provide a kill switch. Waybridge skips scans and automatic switching while TUN is active. Disconnect before pressing **R** to check servers. The included systemd service runs proxy mode as `equa`; starting TUN automatically requires a separately configured privileged service.
 
 ## Local network and systemd
 
@@ -53,9 +67,9 @@ The service connects at boot independently of the connect-on-startup menu settin
 
 ## Latency checks
 
-In proxy mode, Waybridge checks all saved servers every 10 minutes. It measures the current server through the running HTTP proxy and tests other servers with temporary Xray processes, up to six checks at once. The terminal shows the updated list after each scan. A scan updates latency results without interrupting the connection or changing the selection by default.
+In proxy mode, Waybridge checks all saved servers every 10 minutes. The dashboard also starts an initial scan when connecting with no previous measurements. It measures the current server through the running HTTP proxy and tests other servers with temporary Xray processes, up to six checks at once. The terminal shows the updated list after each scan. A scan updates latency results without interrupting the connection or changing the selection by default.
 
-Latency measures time to an HTTPS response from Cloudflare, including connection and TLS setup. A failed check can also mean the test site is unreachable. The list shows the last results, which can become stale. Option **8** or `./start.sh ping` runs a manual scan.
+Latency measures time to an HTTPS response from Cloudflare, including connection and TLS setup. A failed check can also mean the test site is unreachable. The list shows the last results, which can become stale. Press **R**, use option **8** in the numbered menu, or run `./start.sh ping` for a manual scan.
 
 **Experimental auto-switch** is off for new profiles. In proxy mode, enabling it in Settings adds checks of the active proxy between scans (every 60 seconds by default). A failed or slow check (default threshold 500 ms) triggers an early scan. If the current server still fails or exceeds the threshold and a faster working server exists, Waybridge restarts Xray on that server. This interrupts active connections.
 
