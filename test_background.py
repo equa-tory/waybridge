@@ -15,6 +15,28 @@ import waybridge as w
 
 
 class BackgroundTests(unittest.TestCase):
+    def test_after_reboot_discard_stale_session_without_contacting_old_port(self):
+        with tempfile.TemporaryDirectory() as directory:
+            data=Path(directory)
+            background.publish(data,12345,'old')
+            with patch.object(socket,'create_connection',side_effect=socket.timeout) as connect:
+                self.assertIsNone(background.attach(data))
+                connect.assert_not_called()
+            self.assertFalse((data/'.waybridge-session').exists())
+
+    def test_timeout_with_live_owner_keeps_session_and_does_not_spawn(self):
+        with tempfile.TemporaryDirectory() as directory:
+            data=Path(directory)
+            with background.owner(data) as claimed:
+                self.assertTrue(claimed)
+                background.publish(data,12345,'live')
+                with patch.object(socket,'create_connection',side_effect=socket.timeout), \
+                        patch.object(background,'spawn') as spawn:
+                    with self.assertRaisesRegex(ValueError,'running Waybridge'):
+                        background.start('waybridge.py',data)
+                    spawn.assert_not_called()
+                self.assertTrue((data/'.waybridge-session').exists())
+
     def test_partial_results_on_attach_live_sort_and_cancel_over_control_socket(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(w,'DATA',Path(directory)), \
                 patch.object(w,'STATE',Path(directory)/'state.json'), patch.object(w,'LEGACY_DATA',None):
@@ -150,7 +172,10 @@ class AutostartTests(unittest.TestCase):
 
     def test_macos_uses_one_shot_login_item(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(sys,'platform','darwin'), \
-                patch.object(Path,'home',return_value=Path(directory)), patch.object(subprocess,'run') as command:
+                patch.object(Path,'home',return_value=Path(directory)), patch.object(subprocess,'run') as command, \
+                patch.object(autostart,'os',wraps=os) as platform_os:
+            platform_os.name='posix'
+            platform_os.environ=os.environ
             autostart.configure(self.data,self.script,True)
             self.assertEqual(command.call_args_list[0].args[0][0],'osacompile')
             self.assertIn('make login item',command.call_args.kwargs['input'])

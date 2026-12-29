@@ -61,11 +61,19 @@ class Channel:
         self.socket.close()
 
 def attach(data):
+    endpoint=data/'.waybridge-session'
+    if not endpoint.exists(): return None
+    # A reboot releases the lock but leaves the old port and token on disk.
+    # Only the lock owner may clear them. The port might already be reused.
+    with owner(data) as claimed:
+        if claimed: return None
     try:
-        port,token=json.loads((data/'.waybridge-session').read_text())
+        port,token=json.loads(endpoint.read_text())
         sock=socket.create_connection(('127.0.0.1',port),timeout=2)
     except (FileNotFoundError,ConnectionRefusedError):
         return None
+    except socket.timeout as e:
+        raise ValueError('Timed out connecting to the running Waybridge background process') from e
     channel=Channel(sock)
     try:
         channel.send(token)
